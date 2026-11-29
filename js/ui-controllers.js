@@ -727,6 +727,9 @@ function renderDaySelector() {
     `;
     btn.addEventListener('click', () => {
       appState.currentDay = d;
+      if (typeof persistTabSessionSelection === 'function') {
+        persistTabSessionSelection(appState.farmName, d, false);
+      }
       saveState(false);
       renderAll();
     });
@@ -3962,6 +3965,8 @@ function renderAll(forceAllTabs = false, preserveInputs = false) {
     renderBackupAndAuditCenterUI();
     if (!preserveInputs) applyStickySaleDefaults();
     updateLiveFormCalculation();
+    if (typeof ensureVirtualPosNumpadMounted === 'function') ensureVirtualPosNumpadMounted();
+    if (typeof syncVirtualNumpadInputModesAndToggleUI === 'function') syncVirtualNumpadInputModesAndToggleUI();
     return;
   }
 
@@ -4007,6 +4012,8 @@ function renderAll(forceAllTabs = false, preserveInputs = false) {
       renderMerchantDrillDownModal();
     }
   }
+  if (typeof ensureVirtualPosNumpadMounted === 'function') ensureVirtualPosNumpadMounted();
+  if (typeof syncVirtualNumpadInputModesAndToggleUI === 'function') syncVirtualNumpadInputModesAndToggleUI();
 }
 
 // =========================================================================
@@ -4980,18 +4987,20 @@ function initFarmSalesApp() {
     });
   }
 
-  // Cross-Tab & Same-Browser Instant Sync + Immediate Forced Logout when User Deleted
+  // Cross-Tab & Same-Browser Isolated Sync (v103): عزل المزارع بين التبويبات مع تجاهل رسائل نفس التبويب (tabId) وعدم لمس appState.days عند اختلاف المزرعة
   if (liveBroadcastChannel) {
     liveBroadcastChannel.onmessage = (evt) => {
       try {
         const msg = evt.data || {};
+        if (msg.tabId && typeof TAB_INSTANCE_ID !== 'undefined' && msg.tabId === TAB_INSTANCE_ID) {
+          return;
+        }
         if (msg.type === 'USER_DELETED' || msg.type === 'LOCAL_STATE_CHANGED' || msg.type === 'STATE_UPDATED') {
           const raw = localStorage.getItem(STORAGE_KEY);
           if (raw) {
             const parsed = JSON.parse(raw);
-            mergeCloudDataIntoLocal(parsed, !(Number(appState.pendingChanges) > 0));
-            if (verifyActiveUserSession()) {
-              renderAllPreservingActiveInputs();
+            if (typeof applyCrossTabStorageSync === 'function') {
+              applyCrossTabStorageSync(parsed, msg.farmName || parsed.farmName || '', msg.type);
             }
           }
         }
@@ -5003,9 +5012,8 @@ function initFarmSalesApp() {
     if (evt.key === STORAGE_KEY && evt.newValue) {
       try {
         const parsed = JSON.parse(evt.newValue);
-        mergeCloudDataIntoLocal(parsed, !(Number(appState.pendingChanges) > 0));
-        if (verifyActiveUserSession()) {
-          renderAllPreservingActiveInputs();
+        if (typeof applyCrossTabStorageSync === 'function') {
+          applyCrossTabStorageSync(parsed, parsed.farmName || '', 'STORAGE_EVENT');
         }
       } catch (err) {}
     }
@@ -5043,7 +5051,7 @@ function initFarmSalesApp() {
     if (btnInstallPwa) btnInstallPwa.classList.add("hidden");
     deferredPwaPrompt = null;
   });
-  const ACTIVE_PWA_CACHE_NAME = 'farm-sales-v102-numpad-dock';
+  const ACTIVE_PWA_CACHE_NAME = 'farm-sales-v103-farm-isolation';
 
   // Force app hard reload via Service Worker update lifecycle
   async function forceAppHardReload() {
@@ -5078,7 +5086,7 @@ function initFarmSalesApp() {
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
     if (!window.__swRegisteredOnceV86) {
       window.__swRegisteredOnceV86 = true;
-      navigator.serviceWorker.register('./sw.js?v=102', { scope: './' }).catch(() => {});
+      navigator.serviceWorker.register('./sw.js?v=103', { scope: './' }).catch(() => {});
     }
   }
 
@@ -5629,8 +5637,16 @@ function initFarmSalesApp() {
         appState.farmName = newName;
       }
       appState.lastFarmSwitchAt = getSyncedNow();
-      appState.syncOutbox = [];
-      appState.lastDeltaSyncAt = 0;
+      if (oldEditName !== newName) {
+        recordDeletedItem('farms', oldEditName, getSyncedNow(), true);
+      }
+      unrecordDeletedItem('farms', newName);
+      if (typeof enqueueDeltaSyncEvent === 'function') {
+        enqueueDeltaSyncEvent('UPSERT_FARM', { farmName: newName });
+      }
+      if (typeof persistTabSessionSelection === 'function') {
+        persistTabSessionSelection(appState.farmName, appState.currentDay || 1, true);
+      }
       document.getElementById('editCloudFarmOldName').value = '';
       document.getElementById('btnAddNewCloudFarm').textContent = '➕ إنشاء مزرعة جديدة بالسحابة';
       document.getElementById('btnCancelCloudFarmEdit').classList.add('hidden');
@@ -5648,8 +5664,6 @@ function initFarmSalesApp() {
     const nowCreateTs = getSyncedNow();
     appState.farmName = newName;
     appState.lastFarmSwitchAt = nowCreateTs;
-    appState.syncOutbox = [];
-    appState.lastDeltaSyncAt = 0;
     appState.farmResetAt = 0;
     appState.factoryZeroWipeAt = 0;
     appState.hasLocalEdits = true;
@@ -5680,6 +5694,12 @@ function initFarmSalesApp() {
     const editIdEl = document.getElementById('editSaleId');
     if (editIdEl) editIdEl.value = '';
     inp.value = '';
+    if (typeof persistTabSessionSelection === 'function') {
+      persistTabSessionSelection(newName, 1, true);
+    }
+    if (typeof enqueueDeltaSyncEvent === 'function') {
+      enqueueDeltaSyncEvent('UPSERT_FARM', { farmName: newName });
+    }
     saveState(true);
     renderAll(true);
     showToast(`تم إنشاء مزرعة (${newName}) جديدة فارغة مع ثبات الكود الموحد وأسماء التجار الأساسيين!`, '☁️');
@@ -6075,7 +6095,7 @@ function initFarmSalesApp() {
         const wasCurrentActiveUser = (appState.activeUserId === uid);
         saveState(true);
         if (liveBroadcastChannel) {
-          try { liveBroadcastChannel.postMessage({ type: 'USER_DELETED', deletedUserId: uid }); } catch (err) {}
+          try { liveBroadcastChannel.postMessage({ type: 'USER_DELETED', tabId: typeof TAB_INSTANCE_ID !== 'undefined' ? TAB_INSTANCE_ID : '', farmName: String(appState.farmName || '').trim(), deletedUserId: uid }); } catch (err) {}
         }
         if (wasCurrentActiveUser) {
           verifyActiveUserSession();
@@ -7327,6 +7347,9 @@ function initFarmSalesApp() {
     selLiteDayEl.addEventListener('change', (e) => {
       const targetDay = Number(e.target.value) || 1;
       appState.currentDay = targetDay;
+      if (typeof persistTabSessionSelection === 'function') {
+        persistTabSessionSelection(appState.farmName, targetDay, false);
+      }
       saveState(false);
       renderAll();
       showToast(`تم الانتقال إلى محضر (يوم ${targetDay})`, '📅');
@@ -8551,6 +8574,9 @@ function initFarmSalesApp() {
         appState.visibleDays.sort((a, b) => a - b);
       }
       appState.currentDay = dNum;
+      if (typeof persistTabSessionSelection === 'function') {
+        persistTabSessionSelection(appState.farmName, dNum, false);
+      }
       document.querySelector('[data-nav="daily"]').click();
     }
   });
@@ -8784,8 +8810,6 @@ function initFarmSalesApp() {
       syncActiveFarmIntoArchive();
       appState.farmName = newName;
       appState.lastFarmSwitchAt = nowCreateTs;
-      appState.syncOutbox = [];
-      appState.lastDeltaSyncAt = 0;
       appState.farmResetAt = 0;
       appState.factoryZeroWipeAt = 0;
       appState.hasLocalEdits = true;
@@ -8810,8 +8834,14 @@ function initFarmSalesApp() {
       };
       if (inp) inp.value = '';
       if (forceCloudStatusEl) forceCloudStatusEl.classList.add('hidden');
+      if (typeof persistTabSessionSelection === 'function') {
+        persistTabSessionSelection(newName, 1, true);
+      }
+      if (typeof enqueueDeltaSyncEvent === 'function') {
+        enqueueDeltaSyncEvent('UPSERT_FARM', { farmName: newName });
+      }
       checkAndEnforceNewFarmCreationModal();
-      saveState(true, true);
+      saveState(true, false);
       startLiveRealtimeSyncEngine();
       renderAll(true);
       showToast(`✅ تم إنشاء وفتح مزرعة (${newName}) بنجاح — يمكنك الآن تكويد التجار وتسجيل حركات البيع!`, '🏡');
@@ -9230,6 +9260,9 @@ function initFarmSalesApp() {
         appState.visibleDays.sort((a, b) => a - b);
       }
       appState.currentDay = dNum;
+      if (typeof persistTabSessionSelection === 'function') {
+        persistTabSessionSelection(appState.farmName, dNum, false);
+      }
       const dailyTabBtn = document.querySelector('[data-nav="daily"]');
       if (dailyTabBtn) dailyTabBtn.click();
       showToast(`تم الانتقال إلى محضر (يوم ${dNum})`, '📂');
@@ -9763,12 +9796,12 @@ function initFarmSalesApp() {
 
   // Pre-fetch and cache external style.css, vendor-loader.js, excel-template.js & the 6 modular ./js/*.js files (v86)
   const MODULAR_JS_SCRIPTS_ORDER = [
-    './js/core-state.js?v=102',
-    './js/accounting.js?v=102',
-    './js/storage-sync.js?v=102',
-    './js/excel-engine.js?v=102',
-    './js/print-export.js?v=102',
-    './js/ui-controllers.js?v=102'
+    './js/core-state.js?v=103',
+    './js/accounting.js?v=103',
+    './js/storage-sync.js?v=103',
+    './js/excel-engine.js?v=103',
+    './js/print-export.js?v=103',
+    './js/ui-controllers.js?v=103'
   ];
 
   async function preloadExternalAssetsForGoogleSitesEmbed() {
@@ -9977,14 +10010,14 @@ function initFarmSalesApp() {
       const bundledTplEl = cloneDoc.querySelector('#bundledGoogleSitesExcelTemplateJs');
       if (bundledTplEl) {
         const scTpl = document.createElement('script');
-        scTpl.setAttribute('src', './excel-template.js?v=102');
+        scTpl.setAttribute('src', './excel-template.js?v=103');
         bundledTplEl.replaceWith(scTpl);
       }
       const bundledStyleEl = cloneDoc.querySelector('#bundledGoogleSitesStyleCss');
       if (bundledStyleEl) {
         const lnk = document.createElement('link');
         lnk.setAttribute('rel', 'stylesheet');
-        lnk.setAttribute('href', './style.css?v=102');
+        lnk.setAttribute('href', './style.css?v=103');
         bundledStyleEl.replaceWith(lnk);
       }
     }

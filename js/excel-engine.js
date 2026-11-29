@@ -1910,10 +1910,17 @@ function importWorkbookIntoAppState(workbook, sourceFileName = '') {
   appState.defaultTip = lastImportedTip;
   appState.lastExcelSync = `تم التحديث من (${sourceFileName || 'شيت الإكسيل'}) الساعة ${new Date().toLocaleTimeString('ar-EG')}`;
   appState.lastFarmSwitchAt = masterImportTs || getSyncedNow();
-  appState.syncOutbox = []; // إجبار الرفع الشامل لضمان رفع المزرعة المستوردة وfarmsArchive
-  appState.lastDeltaSyncAt = 0;
   syncActiveFarmIntoArchive();
-  // نمرر skipCloudPreMerge = false حتى يندمج تحديث الإكسيل بأمان مع طابور المزامنة السحابية الذري (Atomic Pre-Fetch Merge) دون تضارب
+  if (typeof persistTabSessionSelection === 'function') {
+    persistTabSessionSelection(appState.farmName, appState.currentDay, true);
+  }
+  if (typeof enqueueDeltaSyncEvent === 'function') {
+    enqueueDeltaSyncEvent('IMPORT_FARM', {
+      farmName: appState.farmName,
+      importedAt: masterImportTs || getSyncedNow()
+    });
+  }
+  // نمرر skipCloudPreMerge = false حتى تُرفع المزرعة المستوردة بالكامل تحت عقدتها المعزولة farmsArchive/<safeFarmKey> عبر PATCH دون لمس مزارع الأجهزة الأخرى
   saveState(true, false);
   renderAll();
   showToast(

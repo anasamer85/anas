@@ -8,6 +8,86 @@
 const STORAGE_KEY = 'farm_sales_committee_v70_clean_slate_state';
 const LEGACY_STORAGE_KEYS = ['farm_sales_committee_v68_clean_slate_state', 'farm_sales_committee_v67_clean_slate_state'];
 const ENCRYPTED_VAULT_STORAGE_KEY = 'farm_sales_encrypted_webhook_vault_v70';
+const LAST_OPENED_FARM_KEY = STORAGE_KEY + '_last_opened_farm_v103';
+const TAB_SESSION_FARM_KEY = 'farm_sales_tab_active_farm_v103';
+const TAB_SESSION_DAY_KEY = 'farm_sales_tab_current_day_v103';
+const TAB_INSTANCE_ID = 'tab_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+
+function persistTabSessionSelection(farmName, currentDay, updateGlobalDefault = true) {
+  const cleanFarm = String(farmName ?? '').trim();
+  const safeDay = Math.min(10, Math.max(1, Number(currentDay) || 1));
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      if (cleanFarm) {
+        sessionStorage.setItem(TAB_SESSION_FARM_KEY, cleanFarm);
+      } else {
+        sessionStorage.removeItem(TAB_SESSION_FARM_KEY);
+      }
+      sessionStorage.setItem(TAB_SESSION_DAY_KEY, String(safeDay));
+    }
+  } catch (e) {}
+  if (updateGlobalDefault && cleanFarm) {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(LAST_OPENED_FARM_KEY, cleanFarm);
+      }
+    } catch (e) {}
+  }
+}
+
+function getTabSessionFarmName() {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      return String(sessionStorage.getItem(TAB_SESSION_FARM_KEY) || '').trim();
+    }
+  } catch (e) {}
+  return '';
+}
+
+function getTabSessionCurrentDay() {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const raw = Number(sessionStorage.getItem(TAB_SESSION_DAY_KEY));
+      if (raw >= 1 && raw <= 10) return raw;
+    }
+  } catch (e) {}
+  return 0;
+}
+
+function getLastOpenedFarmName() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      return String(localStorage.getItem(LAST_OPENED_FARM_KEY) || '').trim();
+    }
+  } catch (e) {}
+  return '';
+}
+
+function hydrateActiveFarmFieldsFromArchive(targetFarmName, fallbackDay = 1) {
+  const fName = String(targetFarmName ?? '').trim();
+  if (!fName || !appState.farmsArchive || !appState.farmsArchive[fName]) return false;
+  const fObj = appState.farmsArchive[fName];
+  appState.farmName = fName;
+  appState.days = ensureDaysSchemaIntact(JSON.parse(JSON.stringify(fObj.days || {})));
+  appState.visibleDays = Array.isArray(fObj.visibleDays) && fObj.visibleDays.length > 0 ? [...fObj.visibleDays] : [1];
+  appState.defaultPrice = fObj.defaultPrice !== undefined ? Number(fObj.defaultPrice) : 0;
+  appState.defaultTip = fObj.defaultTip !== undefined ? Number(fObj.defaultTip) : 0;
+  appState.lastScaleNo = fObj.lastScaleNo !== undefined ? Number(fObj.lastScaleNo) : 0;
+  appState.farmResetAt = Number(fObj.farmResetAt) || 0;
+  appState.lastBulkImportAt = Number(fObj.lastBulkImportAt) || 0;
+  const chosenDay = Number(fallbackDay) || Number(appState.currentDay) || 1;
+  appState.currentDay = appState.visibleDays.includes(chosenDay) ? chosenDay : (appState.visibleDays[0] || 1);
+  return true;
+}
+
+if (typeof window !== 'undefined') {
+  window.TAB_INSTANCE_ID = TAB_INSTANCE_ID;
+  window.persistTabSessionSelection = persistTabSessionSelection;
+  window.getTabSessionFarmName = getTabSessionFarmName;
+  window.getTabSessionCurrentDay = getTabSessionCurrentDay;
+  window.getLastOpenedFarmName = getLastOpenedFarmName;
+  window.hydrateActiveFarmFieldsFromArchive = hydrateActiveFarmFieldsFromArchive;
+}
 const EMBEDDED_CLOUD_WEBHOOK_URL = '';
 const EMBEDDED_DEFAULT_FARM_NAME = '';
 let isInitialCloudPullPending = false;
@@ -908,10 +988,11 @@ function ensureDeletedTimestampsStructure(obj) {
 }
 
 function applyParsedStateObject(parsed) {
-  if (!parsed || !parsed.days || !parsed.merchants) return false;
+  if (!parsed || (!parsed.days && (!parsed.farmsArchive || Object.keys(parsed.farmsArchive).length === 0)) || !parsed.merchants) return false;
   if (!parsed.farmsArchive || typeof parsed.farmsArchive !== 'object') {
     parsed.farmsArchive = {};
   }
+  // فك أي ضغط قديم والتأكد من وجود المزرعة النشطة داخل farmsArchive
   const parsedFarmName = String(parsed.farmName ?? '').trim();
   if (parsedFarmName && parsed.days && typeof parsed.days === 'object' && !parsed.farmsArchive[parsedFarmName]) {
     parsed.farmsArchive[parsedFarmName] = {
@@ -929,6 +1010,7 @@ function applyParsedStateObject(parsed) {
   }
   const savedWebhook = (getEmbeddedWebhookUrl() || parsed.webhookUrl || appState.webhookUrl || '').trim();
   appState = { ...getDefaultState(), ...parsed, webhookUrl: savedWebhook };
+  appState.schemaVersion = 103;
   appState.deletedIds = ensureDeletedIdsStructure(appState.deletedIds);
   appState.deletedTimestamps = ensureDeletedTimestampsStructure(appState.deletedTimestamps);
   if (!Array.isArray(appState.syncOutbox)) appState.syncOutbox = [];
@@ -1033,6 +1115,31 @@ function applyParsedStateObject(parsed) {
   if (!Array.isArray(appState.visibleDays) || appState.visibleDays.length === 0) {
     appState.visibleDays = [1];
   }
+  // عزل جلسة التبويب (Per-Tab Session Isolation): استعادة مزرعة ويوم هذا التبويب من sessionStorage وعدم السماح لتبويب آخر بسرقة مزرعته عند Refresh
+  const deletedFarmsSet = new Set(((appState.deletedIds && appState.deletedIds.farms) || []).map(String));
+  const sessionFarm = getTabSessionFarmName();
+  const sessionDay = getTabSessionCurrentDay();
+  const lastOpenedFarm = getLastOpenedFarmName();
+  const availableFarms = Object.keys(appState.farmsArchive || {}).filter(k => k && String(k).trim() && !deletedFarmsSet.has(k));
+
+  let resolvedTabFarm = '';
+  if (sessionFarm && appState.farmsArchive[sessionFarm] && !deletedFarmsSet.has(sessionFarm)) {
+    resolvedTabFarm = sessionFarm;
+  } else if (lastOpenedFarm && appState.farmsArchive[lastOpenedFarm] && !deletedFarmsSet.has(lastOpenedFarm)) {
+    resolvedTabFarm = lastOpenedFarm;
+  } else if (appState.farmName && appState.farmsArchive[appState.farmName] && !deletedFarmsSet.has(appState.farmName)) {
+    resolvedTabFarm = appState.farmName;
+  } else if (availableFarms.length > 0) {
+    resolvedTabFarm = availableFarms[0];
+  }
+
+  if (resolvedTabFarm) {
+    hydrateActiveFarmFieldsFromArchive(resolvedTabFarm, sessionDay || appState.currentDay || 1);
+    persistTabSessionSelection(appState.farmName, appState.currentDay, false);
+  } else {
+    appState.days = ensureDaysSchemaIntact(appState.days);
+  }
+
   deduplicateAllDaysInState(appState);
   unifyGlobalMerchantsRegistry();
   if (typeof syncActiveFarmIntoArchive === 'function') {

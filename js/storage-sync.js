@@ -220,14 +220,13 @@ function activateFarmFromArchive(targetFarm) {
   const nowSwitchTs = getSyncedNow();
   appState.farmName = targetFarm;
   appState.lastFarmSwitchAt = nowSwitchTs;
-  appState.syncOutbox = [];
-  appState.lastDeltaSyncAt = 0;
+  // الحفاظ الكامل على طابور المزامنة syncOutbox للمزرعة السابقة دون تصفيره لمنع ضياع أي حركة لم تُرفع بعد
   appState.hasLocalEdits = true;
   localMutationEpoch++;
   lastLocalMutationAt = Date.now();
   appState.farmResetAt = Number(fObj.farmResetAt) || 0;
   appState.lastBulkImportAt = Number(fObj.lastBulkImportAt) || 0;
-  appState.days = JSON.parse(JSON.stringify(fObj.days || {}));
+  appState.days = ensureDaysSchemaIntact(JSON.parse(JSON.stringify(fObj.days || {})));
   appState.visibleDays = Array.isArray(fObj.visibleDays) && fObj.visibleDays.length > 0 ? [...fObj.visibleDays] : [1];
   appState.defaultPrice = fObj.defaultPrice !== undefined ? Number(fObj.defaultPrice) : 0;
   appState.defaultTip = fObj.defaultTip !== undefined ? Number(fObj.defaultTip) : 0;
@@ -236,7 +235,10 @@ function activateFarmFromArchive(targetFarm) {
   deduplicateAllDaysInState(appState);
   unifyGlobalMerchantsRegistry();
   syncActiveFarmIntoArchive();
-  appState.currentDay = 1;
+  appState.currentDay = appState.visibleDays[0] || 1;
+  if (typeof persistTabSessionSelection === 'function') {
+    persistTabSessionSelection(appState.farmName, appState.currentDay, true);
+  }
   activeRecalledPendingId = '';
   const saleForm = document.getElementById('saleEntryForm');
   if (saleForm) saleForm.reset();
@@ -346,8 +348,8 @@ function getDeltaEventTargetKey(actionType, payload) {
     const uid = payload.user ? payload.user.id : payload.id;
     return `user:${String(uid || '')}`;
   }
-  if (actionType === 'DELETE_FARM') {
-    return `farm:${String(payload.farmName || '')}`;
+  if (actionType === 'DELETE_FARM' || actionType === 'UPSERT_FARM' || actionType === 'IMPORT_FARM' || actionType === 'RESET_FARM') {
+    return `farm:${actionType}:${String(payload.farmName || fName || '')}`;
   }
   if (actionType === 'DELETE_DAY') {
     return `delday:${fName}:${dNum}`;
@@ -742,12 +744,18 @@ function normalizeIncomingCloudPayload(data) {
   if (data.deletedIds && typeof data.deletedIds === 'object') {
     data.deletedIds = ensureDeletedIdsStructure(data.deletedIds);
   }
+  const normalizedArchive = {};
   if (data.farmsArchive && typeof data.farmsArchive === 'object') {
     Object.keys(data.farmsArchive).forEach(fKey => {
       const fObj = data.farmsArchive[fKey];
       if (fObj && typeof fObj === 'object') {
+        const canonicalName = String(fObj.farmName || fKey || '').trim();
+        if (!canonicalName) return;
+        fObj.farmName = canonicalName;
         if (fObj.days && typeof fObj.days === 'object') {
           fObj.days = ensureDaysSchemaIntact(fObj.days);
+        } else {
+          fObj.days = ensureDaysSchemaIntact({});
         }
         if (fObj.merchants !== undefined) {
           fObj.merchants = normalizeCloudOrLocalArray(fObj.merchants);
@@ -756,8 +764,38 @@ function normalizeIncomingCloudPayload(data) {
           const fv = normalizeCloudOrLocalArray(fObj.visibleDays).map(Number).filter(d => d >= 1 && d <= 10);
           fObj.visibleDays = fv.length > 0 ? fv : [1];
         }
+        const existingNorm = normalizedArchive[canonicalName];
+        if (!existingNorm || (Date.parse(String(fObj.updatedAt || '')) || 0) >= (Date.parse(String(existingNorm.updatedAt || '')) || 0)) {
+          normalizedArchive[canonicalName] = fObj;
+        }
       }
     });
+  }
+  data.farmsArchive = normalizedArchive;
+
+  // التوافق الرجعي التلقائي (v103 Zero-Downtime Migration): ترحيل بيانات الجذر القديم (/days) إلى farmsArchive[cloudFarmName] عند الحاجة فقط
+  const rootFarmName = String(data.farmName ?? '').trim();
+  const isLegacySchema = Number(data.schemaVersion || 0) < 103;
+  const delFarms = (data.deletedIds && Array.isArray(data.deletedIds.farms)) ? data.deletedIds.farms.map(String) : [];
+  if (rootFarmName && data.days && typeof data.days === 'object' && !delFarms.includes(rootFarmName)) {
+    const existingArch = data.farmsArchive[rootFarmName];
+    const rootUpdMs = Date.parse(String(data.updatedAt || '')) || Number(data.last_sync_timestamp) || 0;
+    const archUpdMs = existingArch ? (Date.parse(String(existingArch.updatedAt || '')) || 0) : 0;
+    const shouldMigrateRoot = !existingArch || (isLegacySchema && rootUpdMs > archUpdMs);
+    if (shouldMigrateRoot) {
+      data.farmsArchive[rootFarmName] = {
+        farmName: rootFarmName,
+        updatedAt: data.updatedAt || new Date(getSyncedNow()).toISOString(),
+        farmResetAt: Number(data.farmResetAt) || 0,
+        lastBulkImportAt: Number(data.lastBulkImportAt) || 0,
+        visibleDays: Array.isArray(data.visibleDays) && data.visibleDays.length > 0 ? [...data.visibleDays] : [1],
+        defaultPrice: data.defaultPrice !== undefined ? Number(data.defaultPrice) : 0,
+        defaultTip: data.defaultTip !== undefined ? Number(data.defaultTip) : 0,
+        lastScaleNo: data.lastScaleNo !== undefined ? Number(data.lastScaleNo) : 0,
+        merchants: Array.isArray(data.merchants) ? JSON.parse(JSON.stringify(data.merchants)) : [],
+        days: JSON.parse(JSON.stringify(data.days))
+      };
+    }
   }
   return data;
 }
@@ -1223,10 +1261,13 @@ if (typeof window !== 'undefined') {
 function mergeCloudDataIntoLocal(cloudData, preferCloud = true) {
   if (!cloudData || typeof cloudData !== 'object') return false;
   normalizeIncomingCloudPayload(cloudData);
-  if (!cloudData.days || !cloudData.merchants) return false;
-  // فك ضغط الأرشيف تلقائياً لكلا الطرفين (localState و cloudData) إذا كانت المزرعة النشطة غير موجودة داخل farmsArchive بسبب ضغط buildCompactStateForLocalStorage
+  const hasCloudArchive = Boolean(cloudData.farmsArchive && typeof cloudData.farmsArchive === 'object' && Object.keys(cloudData.farmsArchive).length > 0);
+  if ((!cloudData.days && !hasCloudArchive) || !cloudData.merchants) return false;
+  // ضمان وجود المزرعة النشطة محلياً داخل farmsArchive قبل أي دمج
   ensureObjectActiveFarmInArchive(appState);
-  ensureObjectActiveFarmInArchive(cloudData);
+  if (Number(cloudData.schemaVersion || 0) < 103) {
+    ensureObjectActiveFarmInArchive(cloudData);
+  }
 
   // معايرة ساعة الجهاز المحلي مع طابع وقت السحابة لتعويض أي تأخر في ساعة الهاتف (Clock Skew Calibration)
   if (cloudData.updatedAt) {
@@ -1444,107 +1485,57 @@ function mergeCloudDataIntoLocal(cloudData, preferCloud = true) {
     appState.deletedIds = mergedDeletedIds;
   }
 
-  if (isLocalEffectivelyFresh) {
-    // متصفح جديد أو فارغ يسحب من السحابة مع استخدام الدمج الجزئي بالمعرفات (mergeDaysObjects & mergeArraysById) لضمان عدم ضياع أي عنصر
-    appState.farmName = cloudFarmName;
-    appState.farmResetAt = cloudResetAt;
-    appState.merchants = mergeArraysById(appState.merchants, cloudData.merchants, mergedDeletedIds.merchants, 'code', true)
-      .sort((a, b) => Number(a.code) - Number(b.code));
-    appState.days = mergeDaysObjects(appState.days, cloudData.days, mergedDeletedIds, true, 0, cloudResetAt);
-    appState.visibleDays = Array.isArray(cloudData.visibleDays) && cloudData.visibleDays.length > 0 ? [...cloudData.visibleDays] : [1];
-    appState.defaultPrice = cloudData.defaultPrice !== undefined ? Number(cloudData.defaultPrice) : 0;
-    appState.defaultTip = cloudData.defaultTip !== undefined ? Number(cloudData.defaultTip) : 0;
-    appState.lastScaleNo = cloudData.lastScaleNo !== undefined ? Number(cloudData.lastScaleNo) : 0;
-  } else if (sameActiveFarm) {
-    // الجهازان يعملان على نفس المزرعة النشطة: دمج جزئي عميق للسجلات والأسعار مع احترام هامش اختلاف التوقيت
-    const mergedDaysResult = mergeDaysObjects(appState.days, cloudData.days, mergedDeletedIds, preferCloud, localResetAt, cloudResetAt);
-    const totalMovAfterMerge = countMovements(mergedDaysResult);
-    appState.farmResetAt = totalMovAfterMerge > 0 ? 0 : Math.max(localResetAt, cloudResetAt);
-    appState.merchants = mergeArraysById(appState.merchants, cloudData.merchants, mergedDeletedIds.merchants, 'code', preferCloud)
-      .sort((a, b) => Number(a.code) - Number(b.code));
-    appState.days = mergedDaysResult;
+  // دمج دليل التجار الموحد عالمياً لجميع المزارع
+  appState.merchants = mergeArraysById(appState.merchants, cloudData.merchants, mergedDeletedIds.merchants, 'code', preferCloud)
+    .sort((a, b) => Number(a.code) - Number(b.code));
 
-    if (isTimestampSignificantlyNewer(localResetAt, Math.max(cloudResetAt, cloudMaxAddedAt), CLOCK_SKEW_BUFFER_MS) && totalMovAfterMerge === 0) {
-      appState.visibleDays = getVisibleDays();
-    } else if (isTimestampSignificantlyNewer(cloudResetAt, Math.max(localResetAt, localMaxAddedAt), CLOCK_SKEW_BUFFER_MS) && totalMovAfterMerge === 0) {
-      appState.visibleDays = Array.isArray(cloudData.visibleDays) && cloudData.visibleDays.length > 0 ? [...cloudData.visibleDays] : [1];
-      appState.defaultPrice = Number(cloudData.defaultPrice) || 0;
-      appState.defaultTip = Number(cloudData.defaultTip) || 0;
-      appState.lastScaleNo = Number(cloudData.lastScaleNo) || 0;
-    } else {
-      const visSet = new Set([
-        ...(Array.isArray(appState.visibleDays) ? appState.visibleDays : [1]),
-        ...(Array.isArray(cloudData.visibleDays) ? cloudData.visibleDays : [1])
-      ]);
-      for (let d = 1; d <= 10; d++) {
-        const dm = appState.days[d];
-        if (dm && ((dm.sales && dm.sales.length > 0) || (dm.pendingSales && dm.pendingSales.length > 0) || (dm.expenses && dm.expenses.length > 0))) {
-          visSet.add(d);
-        }
-      }
-      appState.visibleDays = Array.from(visSet).filter(d => !(appState.days[d] && appState.days[d].isHidden)).sort((a, b) => a - b);
-      getVisibleDays();
+  // معمارية العزل الصارم (Strict Farm Isolation v103):
+  // جميع المزارع دُمجت بشكل مستقل تماماً داخل appState.farmsArchive[fKey] أعلاه.
+  // نختار المزرعة النشطة لهذا التبويب فقط (دون خطفها أبداً من تبويب/جهاز آخر)، ثم نعيد تعبئة appState.days حصرياً من appState.farmsArchive[activeLocalFarmName].days
+  const liveArchiveKeys = Object.keys(appState.farmsArchive || {}).filter(k => k && String(k).trim() && !delFarmsSet.has(k));
+  const preferredTabFarm = (typeof getTabSessionFarmName === 'function' ? getTabSessionFarmName() : '') || localFarmName;
 
-      if (cloudData.defaultPrice !== undefined && (preferCloud || !Number(appState.defaultPrice))) {
-        appState.defaultPrice = Number(cloudData.defaultPrice) || Number(appState.defaultPrice) || 0;
-      }
-      if (cloudData.defaultTip !== undefined && (preferCloud || !Number(appState.defaultTip))) {
-        appState.defaultTip = Number(cloudData.defaultTip) || Number(appState.defaultTip) || 0;
-      }
-      if (cloudData.lastScaleNo !== undefined) {
-        appState.lastScaleNo = Math.max(Number(appState.lastScaleNo) || 0, Number(cloudData.lastScaleNo) || 0);
-      }
-    }
-  } else {
-    // السحابة تشير لمزرعة مختلفة: ندمج قائمة التجار الموحدة عالمياً لجميع المزارع، وندمج حركات مزرعة السحابة جزئياً بالمعرفات في أرشيفها المستقل
-    appState.merchants = mergeArraysById(appState.merchants, cloudData.merchants, mergedDeletedIds.merchants, 'code', preferCloud)
-      .sort((a, b) => Number(a.code) - Number(b.code));
-    const existingCloudArch = (appState.farmsArchive && appState.farmsArchive[cloudFarmName]) || null;
-    const incomingCloudArch = {
-      farmName: cloudFarmName,
-      updatedAt: cloudData.updatedAt || new Date(getSyncedNow()).toISOString(),
-      farmResetAt: cloudResetAt,
-      lastBulkImportAt: cloudBulkImportAt,
-      visibleDays: Array.isArray(cloudData.visibleDays) ? cloudData.visibleDays : [1],
-      defaultPrice: cloudData.defaultPrice !== undefined ? Number(cloudData.defaultPrice) : 0,
-      defaultTip: cloudData.defaultTip !== undefined ? Number(cloudData.defaultTip) : 0,
-      lastScaleNo: cloudData.lastScaleNo !== undefined ? Number(cloudData.lastScaleNo) : 0,
-      merchants: JSON.parse(JSON.stringify(appState.merchants)),
-      days: cloudData.days
-    };
-    appState.farmsArchive[cloudFarmName] = existingCloudArch
-      ? mergeFarmSnapshots(existingCloudArch, incomingCloudArch, cloudFarmName)
-      : incomingCloudArch;
-    // Also merge our currently active local farm with its counterpart inside cloudData.farmsArchive (if present) so its data stays 100% up-to-date without switching away from it!
-    if (cloudData.farmsArchive && cloudData.farmsArchive[localFarmName] && appState.farmsArchive[localFarmName]) {
-      const mergedActiveSnap = mergeFarmSnapshots(appState.farmsArchive[localFarmName], cloudData.farmsArchive[localFarmName], localFarmName);
-      appState.farmsArchive[localFarmName] = mergedActiveSnap;
-      appState.days = JSON.parse(JSON.stringify(mergedActiveSnap.days || appState.days));
-      appState.visibleDays = Array.isArray(mergedActiveSnap.visibleDays) && mergedActiveSnap.visibleDays.length > 0 ? [...mergedActiveSnap.visibleDays] : [1];
-    }
-    // Never hijack or overwrite the user's active farm selection during background sync if the user has local edits or multiple farms in archive!
-    const userExplicitlySelectedFarm = Boolean((appState.hasLocalEdits && localFarmName) || Number(appState.lastFarmSwitchAt) > 0 || Object.keys(appState.farmsArchive || {}).length > 1);
-    if ((preferCloud || !localFarmName) && !userExplicitlySelectedFarm && cloudFarmName && !mergedDeletedIds.farms.includes(cloudFarmName)) {
-      activateFarmFromArchive(cloudFarmName);
-    }
+  let activeLocalFarmName = '';
+  if (preferredTabFarm && appState.farmsArchive[preferredTabFarm] && !delFarmsSet.has(preferredTabFarm)) {
+    activeLocalFarmName = preferredTabFarm;
+  } else if (localFarmName && appState.farmsArchive[localFarmName] && !delFarmsSet.has(localFarmName)) {
+    activeLocalFarmName = localFarmName;
+  } else if (cloudFarmName && appState.farmsArchive[cloudFarmName] && !delFarmsSet.has(cloudFarmName)) {
+    activeLocalFarmName = cloudFarmName;
+  } else if (liveArchiveKeys.length > 0) {
+    activeLocalFarmName = liveArchiveKeys[0];
   }
 
-  // إذا كان المتصفح المحلي بدون اسم مزرعة نشطة (جهاز جديد أو بعد مسح الكاش)، نعتمد اسم المزرعة القادم من السحابة أو الأرشيف فوراً
-  if (!String(appState.farmName ?? '').trim()) {
-    const candCloudFarm = String(cloudData.farmName ?? '').trim();
-    const archKeys = Object.keys(appState.farmsArchive || {}).filter(k => k && String(k).trim() && !mergedDeletedIds.farms.includes(k));
-    if (candCloudFarm && !mergedDeletedIds.farms.includes(candCloudFarm)) {
-      appState.farmName = candCloudFarm;
-      if (appState.farmsArchive && appState.farmsArchive[candCloudFarm]) {
-        activateFarmFromArchive(candCloudFarm);
-      }
-    } else if (archKeys.length > 0) {
-      activateFarmFromArchive(archKeys[0]);
-    }
-  }
-  if (String(appState.farmName ?? '').trim()) {
+  if (activeLocalFarmName && appState.farmsArchive[activeLocalFarmName]) {
+    const activeSnap = appState.farmsArchive[activeLocalFarmName];
+    appState.farmName = activeLocalFarmName;
+    appState.days = ensureDaysSchemaIntact(JSON.parse(JSON.stringify(activeSnap.days || {})));
+    appState.visibleDays = Array.isArray(activeSnap.visibleDays) && activeSnap.visibleDays.length > 0 ? [...activeSnap.visibleDays] : [1];
+    getVisibleDays();
+    appState.defaultPrice = activeSnap.defaultPrice !== undefined ? Number(activeSnap.defaultPrice) : (Number(appState.defaultPrice) || 0);
+    appState.defaultTip = activeSnap.defaultTip !== undefined ? Number(activeSnap.defaultTip) : (Number(appState.defaultTip) || 0);
+    appState.lastScaleNo = activeSnap.lastScaleNo !== undefined ? Number(activeSnap.lastScaleNo) : (Number(appState.lastScaleNo) || 0);
+    appState.farmResetAt = Number(activeSnap.farmResetAt) || 0;
+    appState.lastBulkImportAt = Number(activeSnap.lastBulkImportAt) || 0;
+    const savedTabDay = (typeof getTabSessionCurrentDay === 'function' ? getTabSessionCurrentDay() : 0) || Number(appState.currentDay) || 1;
+    appState.currentDay = appState.visibleDays.includes(savedTabDay) ? savedTabDay : (appState.visibleDays[0] || 1);
     appState.factoryZeroWipeAt = 0;
+    if (typeof persistTabSessionSelection === 'function') {
+      persistTabSessionSelection(appState.farmName, appState.currentDay, false);
+    }
+  } else if (isLocalEffectivelyFresh && cloudFarmName && !delFarmsSet.has(cloudFarmName) && cloudData.days) {
+    appState.farmName = cloudFarmName;
+    appState.days = ensureDaysSchemaIntact(JSON.parse(JSON.stringify(cloudData.days)));
+    appState.visibleDays = Array.isArray(cloudData.visibleDays) && cloudData.visibleDays.length > 0 ? [...cloudData.visibleDays] : [1];
+    appState.factoryZeroWipeAt = 0;
+    if (typeof persistTabSessionSelection === 'function') {
+      persistTabSessionSelection(appState.farmName, appState.currentDay || 1, false);
+    }
+  } else if (!activeLocalFarmName) {
+    appState.farmName = '';
+    appState.days = ensureDaysSchemaIntact({});
   }
+
   deduplicateAllDaysInState(appState);
   syncActiveFarmIntoArchive();
   if (cloudData.updatedAt) appState.updatedAt = cloudData.updatedAt;
@@ -1640,9 +1631,9 @@ function resolveFirebaseRecordCollectionKey(rawDaysObj, dayNum, category, record
   return safeIdKey;
 }
 
-function buildGranularDayMetaPatchPaths(patchObj, dayNum, dayObj) {
+function buildGranularDayMetaPatchPaths(patchObj, dayNum, dayObj, farmBasePrefix = '') {
   if (!dayObj || typeof dayObj !== 'object') return;
-  const base = `days/${dayNum}`;
+  const base = farmBasePrefix ? `${farmBasePrefix}/days/${dayNum}` : `days/${dayNum}`;
   patchObj[`${base}/dayNumber`] = Number(dayNum) || 1;
   patchObj[`${base}/dateLabel`] = dayObj.dateLabel || `اليوم ${dayNum}`;
   patchObj[`${base}/labelUpdatedAt`] = Number(dayObj.labelUpdatedAt) || 0;
@@ -1674,7 +1665,8 @@ async function performAtomicPreFetchMerge(rawUrl) {
       lastFetchedRawCloudDays = JSON.parse(JSON.stringify(rawParsed.days));
     }
     const remoteData = normalizeIncomingCloudPayload(rawParsed);
-    if (remoteData && remoteData.days && remoteData.merchants) {
+    const hasRemoteData = Boolean(remoteData && (remoteData.days || (remoteData.farmsArchive && Object.keys(remoteData.farmsArchive).length > 0)) && remoteData.merchants);
+    if (hasRemoteData) {
       // دمج ذري مع تفضيل التعديلات المحلية الحديثة (preferCloud = false) لمنع مسح أو استبدال فواتير المندوبين الآخرين
       mergeCloudDataIntoLocal(remoteData, false);
       renderAllPreservingActiveInputs();
@@ -1772,7 +1764,7 @@ async function pushDatabaseToCloud(silent = false, forcePush = false, skipPreFet
             appState.lastExcelSync = `مزامنة جزئية فورية ⚡ (${new Date().toLocaleTimeString('ar-EG')})`;
             saveState(false);
             if (liveBroadcastChannel) {
-              try { liveBroadcastChannel.postMessage({ type: 'STATE_UPDATED', updatedAt: appState.updatedAt }); } catch (e) {}
+              try { liveBroadcastChannel.postMessage({ type: 'STATE_UPDATED', tabId: typeof TAB_INSTANCE_ID !== 'undefined' ? TAB_INSTANCE_ID : '', farmName: String(appState.farmName || '').trim(), updatedAt: appState.updatedAt }); } catch (e) {}
             }
             verifyActiveUserSession();
             if (!silent) showToast('✅ تم رفع ودمج الحركات الجديدة لحظياً عبر المزامنة الجزئية السريعة (Delta Sync)!', '⚡');
@@ -1803,47 +1795,36 @@ async function pushDatabaseToCloud(silent = false, forcePush = false, skipPreFet
       }
     }
 
-    // 3. دعم طلبات PATCH الجزئية الدقيقة على مستوى السجل (Granular Record-Path Firebase PATCH) بعد الجلب والدمج المسبق الذري
-    if (canUseDeltaPush && isFirebase) {
+    // 3. معمارية العزل الصارم السحابي (v103 Farm-Scoped Firebase PATCH):
+    //    جميع العمليات اليومية وإنشاء المزارع واستيراد الإكسيل تكتب حصرياً تحت farmsArchive/<safeFarmKey>/...
+    //    ويُمنع تماماً الكتابة على الجذر /days أو تغيير /farmName، بينما ينحصر PUT الجذري في التصفير المصنعي الشامل (Factory Zero Wipe) فقط.
+    const isFactoryZeroWipe = Boolean(
+      skipPreFetchMerge &&
+      Number(appState.factoryZeroWipeAt) > 0 &&
+      !String(appState.farmName || '').trim() &&
+      Object.keys(appState.farmsArchive || {}).length === 0
+    );
+
+    if (isFirebase && !isFactoryZeroWipe) {
       try {
         const nowMsPatch = getSyncedNow();
         const nowIsoPatch = new Date(nowMsPatch).toISOString();
         appState.updatedAt = nowIsoPatch;
+        appState.schemaVersion = 103;
         syncActiveFarmIntoArchive();
 
-        const touchedDaysSet = new Set([Number(appState.currentDay) || 1]);
-        outboxBatch.forEach(ev => {
-          const dNum = Number(ev && ev.payload && ev.payload.dayNum);
-          if (dNum >= 1 && dNum <= 10) touchedDaysSet.add(dNum);
-        });
-
         const patchObj = {
+          schemaVersion: 103,
           updatedAt: nowIsoPatch,
           last_sync_timestamp: nowMsPatch,
           hasLocalEdits: true,
-          farmName: appState.farmName,
-          lastFarmSwitchAt: Number(appState.lastFarmSwitchAt) || 0,
-          farmResetAt: Number(appState.farmResetAt) || 0,
-          factoryZeroWipeAt: Number(appState.factoryZeroWipeAt) || 0,
-          lastBulkImportAt: Number(appState.lastBulkImportAt) || 0,
-          currentDay: appState.currentDay,
-          visibleDays: appState.visibleDays,
-          defaultPrice: appState.defaultPrice,
-          defaultTip: appState.defaultTip,
-          lastScaleNo: appState.lastScaleNo,
+          factoryZeroWipeAt: 0,
           inactivityTimeoutMin: appState.inactivityTimeoutMin,
           deletedIds: ensureDeletedIdsStructure(appState.deletedIds),
           deletedTimestamps: ensureDeletedTimestampsStructure(appState.deletedTimestamps),
           merchants: appState.merchants,
           users: appState.users
         };
-
-        // تحديث البيانات الوصفية لليوم (Day Meta) بمسارات فرعية دقيقة دون استبدال مصفوفات الحركات الكاملة
-        touchedDaysSet.forEach(dNum => {
-          if (appState.days && appState.days[dNum]) {
-            buildGranularDayMetaPatchPaths(patchObj, dNum, appState.days[dNum]);
-          }
-        });
 
         const activeMerchMap = {};
         (appState.merchants || []).forEach(m => {
@@ -1853,50 +1834,103 @@ async function pushDatabaseToCloud(silent = false, forcePush = false, skipPreFet
           patchObj[`merchantsRegistry/${mc}`] = activeMerchMap[mc];
         });
 
-        // بعد إتمام الدمج الذري المسبق (performAtomicPreFetchMerge)، يتم رفع مصفوفة القسم بالكامل لليوم المتأثر لمنع تضارب فهارس Firebase (Array vs Object)
+        const addFarmMetaPatch = (farmNameKey, farmSnap) => {
+          if (!farmNameKey || !farmSnap) return;
+          const safeFKey = sanitizeFirebasePathKey(farmNameKey);
+          const fBase = `farmsArchive/${safeFKey}`;
+          patchObj[`${fBase}/farmName`] = farmNameKey;
+          patchObj[`${fBase}/updatedAt`] = farmSnap.updatedAt || nowIsoPatch;
+          patchObj[`${fBase}/visibleDays`] = Array.isArray(farmSnap.visibleDays) && farmSnap.visibleDays.length > 0 ? farmSnap.visibleDays : [1];
+          patchObj[`${fBase}/defaultPrice`] = Number(farmSnap.defaultPrice) || 0;
+          patchObj[`${fBase}/defaultTip`] = Number(farmSnap.defaultTip) || 0;
+          patchObj[`${fBase}/lastScaleNo`] = Number(farmSnap.lastScaleNo) || 0;
+          patchObj[`${fBase}/farmResetAt`] = Number(farmSnap.farmResetAt) || 0;
+          patchObj[`${fBase}/lastBulkImportAt`] = Number(farmSnap.lastBulkImportAt) || 0;
+        };
+
+        const fullNodeFarmsToPatch = new Set();
+
         outboxBatch.forEach(ev => {
           if (!ev || !ev.action) return;
           const p = ev.payload || {};
+          const evFarm = String(p.farmName || appState.farmName || '').trim();
           const dNum = Number(p.dayNum) || Number(appState.currentDay) || 1;
+          const safeFKey = evFarm ? sanitizeFirebasePathKey(evFarm) : '';
+          const farmSnap = evFarm && appState.farmsArchive ? appState.farmsArchive[evFarm] : null;
+          const fBase = safeFKey ? `farmsArchive/${safeFKey}` : '';
 
-          if (ev.action === 'UPSERT_SALE' || ev.action === 'UPSERT_PENDING' || ev.action === 'UPSERT_EXPENSE') {
+          if (ev.action === 'UPSERT_FARM' || ev.action === 'IMPORT_FARM' || ev.action === 'RESET_FARM') {
+            if (evFarm && farmSnap) {
+              fullNodeFarmsToPatch.add(evFarm);
+            }
+          } else if (ev.action === 'UPSERT_SALE' || ev.action === 'UPSERT_PENDING' || ev.action === 'UPSERT_EXPENSE') {
             const cat = ev.action === 'UPSERT_SALE'
               ? 'sales'
               : (ev.action === 'UPSERT_PENDING' ? 'pendingSales' : 'expenses');
-            if (dNum >= 1 && dNum <= 10 && appState.days && appState.days[dNum]) {
-              patchObj[`days/${dNum}/${cat}`] = appState.days[dNum][cat];
-              buildGranularDayMetaPatchPaths(patchObj, dNum, appState.days[dNum]);
+            if (fBase && dNum >= 1 && dNum <= 10 && farmSnap && farmSnap.days && farmSnap.days[dNum]) {
+              patchObj[`${fBase}/days/${dNum}/${cat}`] = farmSnap.days[dNum][cat];
+              buildGranularDayMetaPatchPaths(patchObj, dNum, farmSnap.days[dNum], fBase);
               if (ev.action === 'UPSERT_SALE') {
-                patchObj[`days/${dNum}/pendingSales`] = appState.days[dNum].pendingSales;
+                patchObj[`${fBase}/days/${dNum}/pendingSales`] = farmSnap.days[dNum].pendingSales;
               }
+              addFarmMetaPatch(evFarm, farmSnap);
             }
           } else if (ev.action === 'DELETE_SALE' || ev.action === 'DELETE_PENDING' || ev.action === 'DELETE_EXPENSE') {
             const cat = ev.action === 'DELETE_SALE'
               ? 'sales'
               : (ev.action === 'DELETE_PENDING' ? 'pendingSales' : 'expenses');
-            if (dNum >= 1 && dNum <= 10 && appState.days && appState.days[dNum]) {
-              patchObj[`days/${dNum}/${cat}`] = appState.days[dNum][cat];
-              buildGranularDayMetaPatchPaths(patchObj, dNum, appState.days[dNum]);
+            if (fBase && dNum >= 1 && dNum <= 10 && farmSnap && farmSnap.days && farmSnap.days[dNum]) {
+              patchObj[`${fBase}/days/${dNum}/${cat}`] = farmSnap.days[dNum][cat];
+              buildGranularDayMetaPatchPaths(patchObj, dNum, farmSnap.days[dNum], fBase);
+              addFarmMetaPatch(evFarm, farmSnap);
             }
           } else if (ev.action === 'UPDATE_DAY_META' && dNum >= 1 && dNum <= 10) {
-            if (appState.days && appState.days[dNum]) {
-              buildGranularDayMetaPatchPaths(patchObj, dNum, appState.days[dNum]);
+            if (fBase && farmSnap && farmSnap.days && farmSnap.days[dNum]) {
+              buildGranularDayMetaPatchPaths(patchObj, dNum, farmSnap.days[dNum], fBase);
+              addFarmMetaPatch(evFarm, farmSnap);
             }
           } else if (ev.action === 'DELETE_FARM' && p.farmName) {
-            const cleanFn = sanitizeFirebasePathKey(p.farmName);
-            patchObj[`farmsArchive/${cleanFn}`] = null;
+            const cleanDelFn = sanitizeFirebasePathKey(p.farmName);
+            patchObj[`farmsArchive/${cleanDelFn}`] = null;
           } else if (ev.action === 'DELETE_DAY' && p.dayNum) {
             const delDayNum = Number(p.dayNum);
-            if (delDayNum >= 1 && delDayNum <= 10 && appState.days && appState.days[delDayNum]) {
-              patchObj[`days/${delDayNum}/sales`] = null;
-              patchObj[`days/${delDayNum}/pendingSales`] = null;
-              patchObj[`days/${delDayNum}/expenses`] = null;
-              buildGranularDayMetaPatchPaths(patchObj, delDayNum, appState.days[delDayNum]);
+            if (fBase && delDayNum >= 1 && delDayNum <= 10 && farmSnap && farmSnap.days && farmSnap.days[delDayNum]) {
+              patchObj[`${fBase}/days/${delDayNum}/sales`] = null;
+              patchObj[`${fBase}/days/${delDayNum}/pendingSales`] = null;
+              patchObj[`${fBase}/days/${delDayNum}/expenses`] = null;
+              buildGranularDayMetaPatchPaths(patchObj, delDayNum, farmSnap.days[delDayNum], fBase);
+              addFarmMetaPatch(evFarm, farmSnap);
             }
           } else if (ev.action === 'DELETE_MERCHANT' && p.code) {
             const delCode = Number(p.code);
             patchObj[`merchantsRegistry/${delCode}`] = null;
           }
+        });
+
+        // عند الرفع اليدوي أو التصفير الفردي أو عدم وجود أحداث تفصيلية في الطابور، نرفع عقدة المزرعة المستهدفة (أو جميع المزارع في forcePush) تحت farmsArchive/<safeFarmKey> بدون لمس الجذر
+        const currentFarmKey = String(appState.farmName || '').trim();
+        if (skipPreFetchMerge && Number(appState.farmResetAt) > 0 && currentFarmKey && appState.farmsArchive[currentFarmKey]) {
+          fullNodeFarmsToPatch.add(currentFarmKey);
+        } else if (forcePush || outboxBatch.length === 0 || Number(appState.lastDeltaSyncAt) === 0) {
+          if (forcePush && appState.farmsArchive && typeof appState.farmsArchive === 'object') {
+            Object.keys(appState.farmsArchive).forEach(fn => {
+              if (fn && appState.farmsArchive[fn]) fullNodeFarmsToPatch.add(fn);
+            });
+          } else if (currentFarmKey && appState.farmsArchive && appState.farmsArchive[currentFarmKey]) {
+            fullNodeFarmsToPatch.add(currentFarmKey);
+          }
+        }
+
+        // إزالة المسارات الفرعية لأي مزرعة ستُرفع كعقدة كاملة لمنع تعارض مفاتيح Firebase PATCH (Ancestor/Descendant Conflict)
+        fullNodeFarmsToPatch.forEach(fn => {
+          const farmSnap = appState.farmsArchive && appState.farmsArchive[fn];
+          if (!farmSnap) return;
+          const safeFKey = sanitizeFirebasePathKey(fn);
+          const fPrefix = `farmsArchive/${safeFKey}/`;
+          Object.keys(patchObj).forEach(k => {
+            if (k.startsWith(fPrefix)) delete patchObj[k];
+          });
+          patchObj[`farmsArchive/${safeFKey}`] = farmSnap;
         });
 
         if (appState.deletedIds && Array.isArray(appState.deletedIds.farms)) {
@@ -1922,43 +1956,57 @@ async function pushDatabaseToCloud(silent = false, forcePush = false, skipPreFet
           body: JSON.stringify(patchObj)
         });
         if (patchRes.ok) {
-          const sentIds = new Set(outboxBatch.map(ev => ev.id));
-          appState.syncOutbox = (appState.syncOutbox || []).filter(ev => !sentIds.has(ev.id));
+          const sentIds = new Set(outboxBatch.map(ev => ev && ev.id).filter(Boolean));
+          appState.syncOutbox = (appState.syncOutbox || []).filter(ev => ev && !sentIds.has(ev.id));
           appState.lastDeltaSyncAt = nowMsPatch;
           appState.pendingChanges = appState.syncOutbox.length;
-          appState.lastExcelSync = `مزامنة جزئية ذرية Firebase PATCH ⚡ (${new Date().toLocaleTimeString('ar-EG')})`;
+          appState.lastExcelSync = `مزامنة معزولة بالمزرعة Firebase PATCH ⚡ (${new Date().toLocaleTimeString('ar-EG')})`;
           saveState(false);
           if (liveBroadcastChannel) {
-            try { liveBroadcastChannel.postMessage({ type: 'STATE_UPDATED', updatedAt: nowIsoPatch }); } catch (e) {}
+            try {
+              liveBroadcastChannel.postMessage({
+                type: 'STATE_UPDATED',
+                tabId: typeof TAB_INSTANCE_ID !== 'undefined' ? TAB_INSTANCE_ID : '',
+                farmName: String(appState.farmName || '').trim(),
+                updatedAt: nowIsoPatch
+              });
+            } catch (e) {}
           }
           verifyActiveUserSession();
-          if (!silent) showToast('✅ تم دمج وتحديث الحركات جزئياً عبر Firebase Granular PATCH الذري بنجاح!', '⚡');
+          if (!silent) showToast('✅ تم دمج ورفع تحديثات المزرعة بعزل تام عبر Firebase PATCH بنجاح!', '⚡');
           return true;
+        } else {
+          if (!silent) showToast(`❌ رفضت قاعدة بيانات Firebase الحفظ (HTTP ${patchRes.status})! تحقق من صلاحيات القواعد أو مفتاح ?auth=`, '❌');
+          return false;
         }
       } catch (fbPatchErr) {
-        // Auto-Fallback إلى PUT الكامل بالأسفل
+        if (!silent) showToast('⚠️ تعذر الاتصال بـ Firebase لحفظ التعديلات — محفوظة محلياً وستُرفع تلقائياً عند عودة الشبكة.', '🟠');
+        return false;
       }
     }
 
-    // 4. المسار الشامل (Full State Snapshot PUT لـ Firebase أو POST لـ GAS)
+    // 4. المسار الشامل (PUT لـ Firebase محصور حصراً في التصفير المصنعي الشامل Factory Zero Wipe، أو Full POST لـ Google Apps Script)
     const method = isFirebase ? 'PUT' : 'POST';
     const nowMs = getSyncedNow();
     const nowIso = new Date(nowMs).toISOString();
     appState.updatedAt = nowIso;
+    appState.schemaVersion = 103;
 
-    const compactArchive = {};
+    const fullArchivePayload = {};
     if (appState.farmsArchive && typeof appState.farmsArchive === 'object') {
       Object.keys(appState.farmsArchive).forEach(k => {
-        if (k !== appState.farmName) {
-          compactArchive[k] = appState.farmsArchive[k];
+        if (k && appState.farmsArchive[k]) {
+          const outKey = isFirebase ? sanitizeFirebasePathKey(k) : k;
+          fullArchivePayload[outKey] = appState.farmsArchive[k];
         }
       });
     }
 
     const payloadStr = JSON.stringify({
+      schemaVersion: 103,
       updatedAt: nowIso,
       last_sync_timestamp: nowMs,
-      isSiteReset: Boolean(isExplicitFarmReset),
+      isSiteReset: Boolean(isExplicitFarmReset || isFactoryZeroWipe),
       hasLocalEdits: true,
       farmName: appState.farmName,
       lastFarmSwitchAt: Number(appState.lastFarmSwitchAt) || 0,
@@ -1976,7 +2024,7 @@ async function pushDatabaseToCloud(silent = false, forcePush = false, skipPreFet
       users: appState.users,
       merchants: appState.merchants,
       days: appState.days,
-      farmsArchive: compactArchive,
+      farmsArchive: fullArchivePayload,
       deltaEvents: outboxBatch
     });
 
@@ -2019,7 +2067,7 @@ async function pushDatabaseToCloud(silent = false, forcePush = false, skipPreFet
     appState.lastExcelSync = `مزامنة حية مؤكدة ✓ (${new Date().toLocaleTimeString('ar-EG')})`;
     saveState(false);
     if (liveBroadcastChannel) {
-      try { liveBroadcastChannel.postMessage({ type: 'STATE_UPDATED', updatedAt: nowIso }); } catch (e) {}
+      try { liveBroadcastChannel.postMessage({ type: 'STATE_UPDATED', tabId: typeof TAB_INSTANCE_ID !== 'undefined' ? TAB_INSTANCE_ID : '', farmName: String(appState.farmName || '').trim(), updatedAt: nowIso }); } catch (e) {}
     }
     verifyActiveUserSession();
     if (!silent) showToast('✅ تم دمج ورفع وحفظ جميع التعديلات والموازين في السحابة بنجاح!', '☁️');
@@ -2110,8 +2158,9 @@ async function pullDatabaseFromCloud(silent = false, skipPushIfEmpty = false, is
       return true;
     }
 
-    // 2. التوافق التلقائي الرجعي (Auto-Fallback) للسحب الكامل (Firebase JSON أو GAS Full Snapshot)
-    if (data && data.days && data.merchants) {
+    // 2. التوافق التلقائي الرجعي (Auto-Fallback) للسحب الكامل (Firebase JSON أو GAS Full Snapshot — يدعم v103 المعزول بـ farmsArchive بدون الحاجة لوجود /days في الجذر)
+    const hasPullPayloadData = Boolean(data && (data.days || (data.farmsArchive && Object.keys(data.farmsArchive).length > 0)) && data.merchants);
+    if (hasPullPayloadData) {
       const prevUpdatedAt = appState.updatedAt;
       const cloudResetTs = Math.max(
         Number(data.factoryZeroWipeAt) || 0,
@@ -2264,7 +2313,7 @@ function triggerThrottledFirebaseStreamPull(packet = null) {
     if (!navigator.onLine || isCloudSyncInProgress || Number(appState.pendingChanges) > 0 || (Array.isArray(appState.syncOutbox) && appState.syncOutbox.length > 0) || (lastLocalMutationAt > 0 && (Date.now() - lastLocalMutationAt < 10000))) {
       return;
     }
-    if (packet && packet.path === '/' && packet.data && packet.data.days && packet.data.merchants) {
+    if (packet && packet.path === '/' && packet.data && (packet.data.days || (packet.data.farmsArchive && Object.keys(packet.data.farmsArchive).length > 0)) && packet.data.merchants) {
       const incomingResetTs = Math.max(Number(packet.data.factoryZeroWipeAt) || 0, Number(packet.data.farmResetAt) || 0);
       const currentResetTs = Math.max(Number(appState.factoryZeroWipeAt) || 0, Number(appState.farmResetAt) || 0);
       if (incomingResetTs > currentResetTs || packet.data.isSiteReset) {
@@ -2464,22 +2513,204 @@ function renderCloudDatabaseHub() {
 }
 
 function buildCompactStateForLocalStorage(stateObj = appState) {
-  const activeFarmKey = String((stateObj && stateObj.farmName) ?? '').trim();
-  const compactLocalArchive = {};
+  // معمارية العزل الصارم v103: الاحتفاظ دائماً بجميع المزارع كاملة داخل farmsArchive (بما فيها المزرعة النشطة) كـ Single Source of Truth
+  const fullArchive = {};
   if (stateObj && stateObj.farmsArchive && typeof stateObj.farmsArchive === 'object') {
     Object.keys(stateObj.farmsArchive).forEach(fKey => {
-      if (fKey !== activeFarmKey) {
-        compactLocalArchive[fKey] = stateObj.farmsArchive[fKey];
+      if (fKey && stateObj.farmsArchive[fKey]) {
+        fullArchive[fKey] = stateObj.farmsArchive[fKey];
       }
     });
   }
+  const activeFarmKey = String((stateObj && stateObj.farmName) ?? '').trim();
+  if (activeFarmKey && stateObj && stateObj.days && !fullArchive[activeFarmKey]) {
+    fullArchive[activeFarmKey] = {
+      farmName: activeFarmKey,
+      updatedAt: stateObj.updatedAt || new Date(getSyncedNow()).toISOString(),
+      farmResetAt: Number(stateObj.farmResetAt) || 0,
+      lastBulkImportAt: Number(stateObj.lastBulkImportAt) || 0,
+      visibleDays: Array.isArray(stateObj.visibleDays) && stateObj.visibleDays.length > 0 ? [...stateObj.visibleDays] : [1],
+      defaultPrice: stateObj.defaultPrice !== undefined ? Number(stateObj.defaultPrice) : 0,
+      defaultTip: stateObj.defaultTip !== undefined ? Number(stateObj.defaultTip) : 0,
+      lastScaleNo: stateObj.lastScaleNo !== undefined ? Number(stateObj.lastScaleNo) : 0,
+      merchants: Array.isArray(stateObj.merchants) ? JSON.parse(JSON.stringify(stateObj.merchants)) : [],
+      days: JSON.parse(JSON.stringify(stateObj.days))
+    };
+  }
   return {
     ...stateObj,
-    farmsArchive: compactLocalArchive
+    schemaVersion: 103,
+    farmsArchive: fullArchive
   };
 }
 if (typeof window !== 'undefined') {
   window.buildCompactStateForLocalStorage = buildCompactStateForLocalStorage;
+}
+
+function mergeSyncOutboxArrays(localOutbox, otherOutbox) {
+  const mapByKey = new Map();
+  const addEv = (ev) => {
+    if (!ev || !ev.action) return;
+    const key = ev.targetKey || ev.id || `${ev.action}:${ev.ts}`;
+    const existing = mapByKey.get(key);
+    if (!existing || (Number(ev.ts) || 0) >= (Number(existing.ts) || 0)) {
+      mapByKey.set(key, ev);
+    }
+  };
+  (Array.isArray(otherOutbox) ? otherOutbox : []).forEach(addEv);
+  (Array.isArray(localOutbox) ? localOutbox : []).forEach(addEv);
+  const merged = Array.from(mapByKey.values()).sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0));
+  return merged.length > 500 ? merged.slice(-500) : merged;
+}
+
+function mergeOtherTabLocalStorageBeforeWrite(storedRawObj, activeFarmKey, preferLocalTab = true) {
+  if (!storedRawObj || typeof storedRawObj !== 'object') return;
+  normalizeIncomingCloudPayload(storedRawObj);
+
+  const localDel = ensureDeletedIdsStructure(appState.deletedIds);
+  const storedDel = ensureDeletedIdsStructure(storedRawObj.deletedIds);
+  const localDelTs = ensureDeletedTimestampsStructure(appState.deletedTimestamps);
+  const storedDelTs = ensureDeletedTimestampsStructure(storedRawObj.deletedTimestamps);
+
+  const mergedDelTs = {
+    sales: { ...storedDelTs.sales, ...localDelTs.sales },
+    pendingSales: { ...storedDelTs.pendingSales, ...localDelTs.pendingSales },
+    expenses: { ...storedDelTs.expenses, ...localDelTs.expenses },
+    merchants: { ...storedDelTs.merchants, ...localDelTs.merchants },
+    users: { ...storedDelTs.users, ...localDelTs.users },
+    farms: { ...storedDelTs.farms, ...localDelTs.farms }
+  };
+  ['sales', 'pendingSales', 'expenses', 'merchants', 'users', 'farms'].forEach(cat => {
+    Object.keys(storedDelTs[cat] || {}).forEach(k => {
+      mergedDelTs[cat][k] = Math.max(Number(localDelTs[cat]?.[k]) || 0, Number(storedDelTs[cat]?.[k]) || 0);
+    });
+  });
+
+  const mergedDelIds = {
+    sales: Array.from(new Set([...localDel.sales, ...storedDel.sales].map(String))),
+    pendingSales: Array.from(new Set([...localDel.pendingSales, ...storedDel.pendingSales].map(String))),
+    expenses: Array.from(new Set([...localDel.expenses, ...storedDel.expenses].map(String))),
+    merchants: Array.from(new Set([...localDel.merchants, ...storedDel.merchants].map(Number))),
+    users: Array.from(new Set([...localDel.users, ...storedDel.users].map(String))),
+    farms: Array.from(new Set([...localDel.farms, ...storedDel.farms].map(String)))
+  };
+
+  sanitizeMergedTombstonesAgainstLiveData(appState, storedRawObj, mergedDelIds, mergedDelTs);
+  pruneDeletedTombstones(mergedDelIds, mergedDelTs, 2000);
+  appState.deletedIds = mergedDelIds;
+  appState.deletedTimestamps = mergedDelTs;
+
+  const delFarmsSet = new Set((mergedDelIds.farms || []).map(String));
+
+  // دمج مزارع التبويبات الأخرى من localStorage دون المساس بـ farmsArchive[activeFarmKey] الخاص بهذا التبويب
+  if (storedRawObj.farmsArchive && typeof storedRawObj.farmsArchive === 'object') {
+    Object.keys(storedRawObj.farmsArchive).forEach(fKey => {
+      if (!fKey || fKey === activeFarmKey || delFarmsSet.has(fKey)) return;
+      const storedSnap = storedRawObj.farmsArchive[fKey];
+      if (!storedSnap || !storedSnap.days) return;
+      const localSnap = appState.farmsArchive[fKey];
+      if (!localSnap || !localSnap.days) {
+        appState.farmsArchive[fKey] = JSON.parse(JSON.stringify(storedSnap));
+      } else {
+        const sMs = Date.parse(String(storedSnap.updatedAt || '')) || 0;
+        const lMs = Date.parse(String(localSnap.updatedAt || '')) || 0;
+        const mergedOtherDays = mergeDaysObjects(localSnap.days, storedSnap.days, mergedDelIds, sMs >= lMs, Number(localSnap.farmResetAt) || 0, Number(storedSnap.farmResetAt) || 0);
+        appState.farmsArchive[fKey] = {
+          ...(sMs >= lMs ? localSnap : storedSnap),
+          ...(sMs >= lMs ? storedSnap : localSnap),
+          farmName: fKey,
+          days: mergedOtherDays,
+          updatedAt: new Date(Math.max(sMs, lMs, getSyncedNow())).toISOString()
+        };
+      }
+    });
+  }
+
+  // حذف أي مزرعة مسجلة رسمياً في شواهد القبور
+  delFarmsSet.forEach(fn => {
+    if (fn && fn !== activeFarmKey) {
+      delete appState.farmsArchive[fn];
+    }
+  });
+
+  // دمج التجار والمستخدمين وطابور المزامنة بالمعرفات حتى لا تُمسح تعديلات التبويب الآخر
+  if (Array.isArray(storedRawObj.merchants) && storedRawObj.merchants.length > 0) {
+    appState.merchants = mergeArraysById(appState.merchants || [], storedRawObj.merchants, mergedDelIds.merchants, 'code', !preferLocalTab)
+      .sort((a, b) => Number(a.code) - Number(b.code));
+  }
+  if (Array.isArray(storedRawObj.users) && storedRawObj.users.length > 0) {
+    const mergedUsers = mergeArraysById(appState.users || [], storedRawObj.users, mergedDelIds.users, 'id', !preferLocalTab);
+    appState.users = mergedUsers.filter(u => u && u.id !== 'visitor' && (u.isSystem || !mergedDelIds.users.includes(u.id)));
+  }
+  if (Array.isArray(storedRawObj.syncOutbox) && storedRawObj.syncOutbox.length > 0) {
+    // الاحتفاظ بأحداث المزارع الأخرى من طابور التبويب الآخر فقط
+    const otherFarmEvents = storedRawObj.syncOutbox.filter(ev => {
+      const evFarm = String((ev && ev.payload && ev.payload.farmName) || '').trim();
+      return evFarm && evFarm !== activeFarmKey;
+    });
+    if (otherFarmEvents.length > 0) {
+      appState.syncOutbox = mergeSyncOutboxArrays(appState.syncOutbox || [], otherFarmEvents);
+    }
+  }
+}
+
+let _lastCrossTabProcessedSig = '';
+function applyCrossTabStorageSync(parsed, incomingFarmName = '', msgType = '') {
+  if (!parsed || typeof parsed !== 'object') return false;
+  const sig = `${msgType}|${incomingFarmName}|${parsed.updatedAt || ''}`;
+  if (sig && sig === _lastCrossTabProcessedSig) return false;
+  _lastCrossTabProcessedSig = sig;
+  setTimeout(() => {
+    if (_lastCrossTabProcessedSig === sig) _lastCrossTabProcessedSig = '';
+  }, 400);
+
+  normalizeIncomingCloudPayload(parsed);
+  const currentTabFarm = String(appState.farmName ?? '').trim();
+  const targetIncomingFarm = String(incomingFarmName || parsed.farmName || '').trim();
+  const touchesActiveFarm = Boolean(
+    !currentTabFarm ||
+    !targetIncomingFarm ||
+    targetIncomingFarm === currentTabFarm ||
+    msgType === 'USER_DELETED' ||
+    (parsed.deletedIds && Array.isArray(parsed.deletedIds.farms) && parsed.deletedIds.farms.includes(currentTabFarm)) ||
+    Number(parsed.factoryZeroWipeAt || 0) > Number(appState.factoryZeroWipeAt || 0)
+  );
+
+  if (Number(parsed.factoryZeroWipeAt || 0) > Number(appState.factoryZeroWipeAt || 0) && Object.keys(parsed.farmsArchive || {}).length === 0) {
+    appState.factoryZeroWipeAt = Number(parsed.factoryZeroWipeAt);
+    appState.farmName = '';
+    appState.farmsArchive = {};
+    appState.days = ensureDaysSchemaIntact({});
+    appState.merchants = [];
+    if (typeof persistTabSessionSelection === 'function') {
+      persistTabSessionSelection('', 1, false);
+    }
+    if (verifyActiveUserSession()) renderAllPreservingActiveInputs(true);
+    return true;
+  }
+
+  if (touchesActiveFarm) {
+    mergeCloudDataIntoLocal(parsed, !(Number(appState.pendingChanges) > 0));
+    if (verifyActiveUserSession()) {
+      renderAllPreservingActiveInputs();
+    }
+    return true;
+  }
+
+  // التحديث قادم لمزرعة مختلفة تماماً عن مزرعة هذا التبويب:
+  // نحدّث farmsArchive[targetIncomingFarm] وبيانات التجار/المستخدمين في الخلفية فقط دون لمس appState.days ودون إعادة رسم الواجهة النشطة
+  mergeOtherTabLocalStorageBeforeWrite(parsed, currentTabFarm, false);
+  if (!verifyActiveUserSession()) return true;
+  if (typeof updateTopCloudFarmDropdownUI === 'function') {
+    updateTopCloudFarmDropdownUI();
+  }
+  if (appState.activeTab === 'sync' && typeof renderCloudDatabaseHub === 'function') {
+    renderCloudDatabaseHub();
+  }
+  return true;
+}
+if (typeof window !== 'undefined') {
+  window.applyCrossTabStorageSync = applyCrossTabStorageSync;
 }
 
 function saveState(incrementPending = true, skipCloudPreMerge = false) {
@@ -2490,11 +2721,38 @@ function saveState(incrementPending = true, skipCloudPreMerge = false) {
     appState.hasLocalEdits = true;
     appState.updatedAt = new Date(getSyncedNow()).toISOString();
   }
+  appState.schemaVersion = 103;
   deduplicateAllDaysInState(appState);
-  // إعادة بناء بيانات المزرعة النشطة في الذاكرة الحية فقط (appState.farmsArchive)
+  // 1. تحديث لقطة المزرعة النشطة لهذا التبويب داخل farmsArchive
   syncActiveFarmIntoArchive();
-  // استبعاد نسخة المزرعة النشطة المكررة من farmsArchive عند التحويل لنص لحفظها في LocalStorage لتوفير 50% من المساحة
-  const serialized = JSON.stringify(buildCompactStateForLocalStorage(appState));
+
+  const activeFarmKey = String(appState.farmName ?? '').trim();
+  const isFactoryWipeNow = Boolean(
+    skipCloudPreMerge &&
+    Number(appState.factoryZeroWipeAt) > 0 &&
+    !activeFarmKey &&
+    Object.keys(appState.farmsArchive || {}).length === 0
+  );
+
+  // 2. التحديث الذري Read-Modify-Write قبل الكتابة في localStorage لمنع مسح تعديلات التبويبات الأخرى على مزارع مختلفة
+  if (!isFactoryWipeNow) {
+    try {
+      const existingRaw = localStorage.getItem(STORAGE_KEY);
+      if (existingRaw) {
+        const existingParsed = JSON.parse(existingRaw);
+        mergeOtherTabLocalStorageBeforeWrite(existingParsed, activeFarmKey, true);
+      }
+    } catch (e) {}
+  }
+
+  // حفظ هوية المزرعة واليوم في sessionStorage الخاص بهذا التبويب (وآخر مزرعة مفتوحة كافتراضي للتبويبات الجديدة فقط)
+  if (typeof persistTabSessionSelection === 'function') {
+    persistTabSessionSelection(activeFarmKey, appState.currentDay || 1, Boolean(incrementPending && activeFarmKey));
+  }
+
+  // الاحتفاظ بجميع المزارع كاملة داخل farmsArchive عند الحفظ المحلي
+  const stateToPersist = buildCompactStateForLocalStorage(appState);
+  const serialized = JSON.stringify(stateToPersist);
   try {
     localStorage.setItem(STORAGE_KEY, serialized);
     localStorage.setItem(STORAGE_KEY + '_show_audit_metadata', appState.showAuditMetadata !== false ? '1' : '0');
@@ -2517,9 +2775,16 @@ function saveState(incrementPending = true, skipCloudPreMerge = false) {
   try {
     window.name = 'FARM_SALES_CLEAN_STATE_V67:' + serialized;
   } catch (e) {}
-  saveToIndexedDB(appState);
+  saveToIndexedDB(stateToPersist);
   if (incrementPending && liveBroadcastChannel) {
-    try { liveBroadcastChannel.postMessage({ type: 'LOCAL_STATE_CHANGED', updatedAt: appState.updatedAt }); } catch (e) {}
+    try {
+      liveBroadcastChannel.postMessage({
+        type: 'LOCAL_STATE_CHANGED',
+        tabId: typeof TAB_INSTANCE_ID !== 'undefined' ? TAB_INSTANCE_ID : '',
+        farmName: activeFarmKey,
+        updatedAt: appState.updatedAt
+      });
+    } catch (e) {}
   }
   if (incrementPending && navigator.onLine && (appState.webhookUrl || getEmbeddedWebhookUrl())) {
     pushDatabaseToCloud(true, skipCloudPreMerge, skipCloudPreMerge);
@@ -2531,11 +2796,10 @@ function saveState(incrementPending = true, skipCloudPreMerge = false) {
 
 function setFarmName(newName, skipImmediateSave = false) {
   syncActiveFarmIntoArchive();
+  const prevFarm = String(appState.farmName ?? '').trim();
   const cleaned = String(newName ?? '').trim();
   appState.farmName = cleaned;
   appState.lastFarmSwitchAt = getSyncedNow();
-  appState.syncOutbox = [];
-  appState.lastDeltaSyncAt = 0;
   if (cleaned) {
     unrecordDeletedItem('farms', cleaned);
   }
@@ -2549,6 +2813,12 @@ function setFarmName(newName, skipImmediateSave = false) {
   document.getElementById('dashFarmNameTitle').textContent = dispName;
   document.title = cleaned ? `نظام محاضر لجان بيع المزارع - ${cleaned}` : 'نظام محاضر لجان بيع المزارع';
   syncActiveFarmIntoArchive();
+  if (typeof persistTabSessionSelection === 'function') {
+    persistTabSessionSelection(cleaned, appState.currentDay || 1, true);
+  }
+  if (cleaned && typeof enqueueDeltaSyncEvent === 'function') {
+    enqueueDeltaSyncEvent('UPSERT_FARM', { farmName: cleaned, previousFarmName: prevFarm });
+  }
   if (!skipImmediateSave) {
     saveState(true);
   }
