@@ -1,30 +1,30 @@
-// Service Worker - نظام محاضر لجان بيع المزارع (Modular Architecture PWA v104)
-const CACHE_NAME = "farm-sales-v104-incognito-cloud-restore";
+// Service Worker - نظام محاضر لجان بيع المزارع (Modular Architecture PWA v105)
+const CACHE_NAME = "farm-sales-v105-sync-loop-and-ui-fix";
 
 const CORE_LOCAL_ASSETS = [
   "./",
   "./index.html",
   "./style.css",
-  "./style.css?v=104",
+  "./style.css?v=105",
   "./excel-template.js",
-  "./excel-template.js?v=104",
+  "./excel-template.js?v=105",
   "./js/core-state.js",
-  "./js/core-state.js?v=104",
+  "./js/core-state.js?v=105",
   "./js/accounting.js",
-  "./js/accounting.js?v=104",
+  "./js/accounting.js?v=105",
   "./js/storage-sync.js",
-  "./js/storage-sync.js?v=104",
+  "./js/storage-sync.js?v=105",
   "./js/excel-engine.js",
-  "./js/excel-engine.js?v=104",
+  "./js/excel-engine.js?v=105",
   "./js/print-export.js",
-  "./js/print-export.js?v=104",
+  "./js/print-export.js?v=105",
   "./js/ui-controllers.js",
-  "./js/ui-controllers.js?v=104",
+  "./js/ui-controllers.js?v=105",
   "./manifest.json",
   "./icon-192.png",
   "./icon-512.png",
   "./vendor/vendor-loader.js",
-  "./vendor/vendor-loader.js?v=104"
+  "./vendor/vendor-loader.js?v=105"
 ];
 
 const EXTERNAL_CDN_ASSETS = [

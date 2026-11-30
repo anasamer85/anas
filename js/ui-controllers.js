@@ -768,8 +768,11 @@ function renderDailyView() {
   const canEditSalesToday = hasPermission('sales') && !dayLocked;
   const canEditExpensesToday = hasPermission('expenses') && !dayLocked;
 
-  document.getElementById('currentDayDateInput').value = summary.dateLabel;
-  document.getElementById('currentDayDateInput').disabled = !canEditSalesToday;
+  const dateInpEl = document.getElementById('currentDayDateInput');
+  if (dateInpEl && document.activeElement !== dateInpEl) {
+    dateInpEl.value = summary.dateLabel;
+  }
+  if (dateInpEl) dateInpEl.disabled = !canEditSalesToday;
   document.getElementById('saleFormDayLabel').textContent = `يوم ${d} - مزرعة ${appState.farmName}`;
   document.getElementById('tblDayTitle').textContent = `يوم ${d} (${summary.dateLabel})${dayLocked ? ' 🔒 [معتمد ومقفل]' : ''} - مزرعة ${appState.farmName}`;
   document.getElementById('expDayTitle').textContent = `يوم ${d}${dayLocked ? ' 🔒' : ''}`;
@@ -2195,41 +2198,68 @@ function renderDashboardView() {
 
   renderFarmCumulativeTrialBalanceUI(filteredSummaries);
 
-  // الرسم البياني يعرض الأيام المفتوحة والتي عليها سجل حركات فقط (الأيام غير النشطة تظل مخفية)
+  // الرسم البياني يعرض الأيام المفتوحة والتي عليها سجل حركات فقط — مع مقارنة بصمة البيانات والتحديث الموضعي update('none') لمنع الوميض نهائياً (v105)
   const chartDays = filteredSummaries;
   const ctx = document.getElementById('dashSalesChart');
   if (ctx && typeof Chart !== 'undefined') {
-    if (dashChartInstance) dashChartInstance.destroy();
-    dashChartInstance = new Chart(ctx, {
-      type: 'bar',
-      data: {
-        labels: chartDays.map(s => `يوم ${s.dayNum} (${s.dateLabel})`),
-        datasets: [
-          {
-            label: 'إجمالي المبيعات بالإكرامية',
-            data: chartDays.map(s => Math.round(s.sumTotalWithTip)),
-            backgroundColor: '#1b365d'
-          },
-          {
-            label: 'صافي النقدية بالخزنة (بعد المصاريف)',
-            data: chartDays.map(s => Math.round(s.netCashInBox)),
-            backgroundColor: '#10b981'
-          },
-          {
-            label: 'صافي المديونية / آجل الفواتير',
-            data: chartDays.map(s => Math.round(s.sumCreditSales)),
-            backgroundColor: '#f59e0b'
-          }
-        ]
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: {
-          legend: { position: 'top', labels: { font: { family: 'Cairo', weight: 'bold' } } }
-        }
+    const labels = chartDays.map(s => `يوم ${s.dayNum} (${s.dateLabel})`);
+    const s1 = chartDays.map(s => Math.round(s.sumTotalWithTip));
+    const s2 = chartDays.map(s => Math.round(s.netCashInBox));
+    const s3 = chartDays.map(s => Math.round(s.sumCreditSales));
+    const chartSignature = JSON.stringify({ labels, s1, s2, s3 });
+
+    const isSameAttachedCanvas = Boolean(
+      dashChartInstance &&
+      dashChartInstance.canvas === ctx &&
+      ctx.isConnected
+    );
+
+    if (isSameAttachedCanvas) {
+      if (chartSignature === window.__lastRenderedDashChartSignature) {
+        return;
       }
-    });
+      dashChartInstance.data.labels = labels;
+      if (dashChartInstance.data.datasets[0]) dashChartInstance.data.datasets[0].data = s1;
+      if (dashChartInstance.data.datasets[1]) dashChartInstance.data.datasets[1].data = s2;
+      if (dashChartInstance.data.datasets[2]) dashChartInstance.data.datasets[2].data = s3;
+      dashChartInstance.update('none');
+      window.__lastRenderedDashChartSignature = chartSignature;
+    } else {
+      if (dashChartInstance) {
+        try { dashChartInstance.destroy(); } catch (e) {}
+      }
+      dashChartInstance = new Chart(ctx, {
+        type: 'bar',
+        data: {
+          labels,
+          datasets: [
+            {
+              label: 'إجمالي المبيعات بالإكرامية',
+              data: s1,
+              backgroundColor: '#1b365d'
+            },
+            {
+              label: 'صافي النقدية بالخزنة (بعد المصاريف)',
+              data: s2,
+              backgroundColor: '#10b981'
+            },
+            {
+              label: 'صافي المديونية / آجل الفواتير',
+              data: s3,
+              backgroundColor: '#f59e0b'
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: {
+            legend: { position: 'top', labels: { font: { family: 'Cairo', weight: 'bold' } } }
+          }
+        }
+      });
+      window.__lastRenderedDashChartSignature = chartSignature;
+    }
   }
 }
 
@@ -4976,7 +5006,7 @@ function initFarmSalesApp() {
         if (wasLoggedInNow) {
           appState.isLoggedIn = true;
           appState.activeUserId = currentActiveUser || 'admin';
-          appState.lastActivityAt = Date.now();
+          appState.lastActivityAt = Date.now(); try { localStorage.setItem(STORAGE_KEY + '_last_activity_at', String(appState.lastActivityAt)); } catch (e) {}
         }
         renderAll();
       }
@@ -5103,7 +5133,7 @@ function initFarmSalesApp() {
     if (btnInstallPwa) btnInstallPwa.classList.add("hidden");
     deferredPwaPrompt = null;
   });
-  const ACTIVE_PWA_CACHE_NAME = 'farm-sales-v104-incognito-cloud-restore';
+  const ACTIVE_PWA_CACHE_NAME = 'farm-sales-v105-sync-loop-and-ui-fix';
 
   // Force app hard reload via Service Worker update lifecycle
   async function forceAppHardReload() {
@@ -5138,7 +5168,7 @@ function initFarmSalesApp() {
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
     if (!window.__swRegisteredOnceV86) {
       window.__swRegisteredOnceV86 = true;
-      navigator.serviceWorker.register('./sw.js?v=104', { scope: './' }).catch(() => {});
+      navigator.serviceWorker.register('./sw.js?v=105', { scope: './' }).catch(() => {});
     }
   }
 
@@ -5209,16 +5239,15 @@ function initFarmSalesApp() {
     showToast(reasonMsg, '🚪');
   }
 
+  const LAST_ACTIVITY_STORAGE_KEY = STORAGE_KEY + '_last_activity_at';
+
   function recordUserActivity() {
     if (!appState.isLoggedIn) return;
     const now = Date.now();
     if (!appState.lastActivityAt || (now - appState.lastActivityAt > 5000)) {
       appState.lastActivityAt = now;
       try {
-        const stateToStore = typeof buildCompactStateForLocalStorage === 'function'
-          ? buildCompactStateForLocalStorage(appState)
-          : appState;
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(stateToStore));
+        localStorage.setItem(LAST_ACTIVITY_STORAGE_KEY, String(now));
       } catch (e) {}
     }
   }
@@ -5226,7 +5255,15 @@ function initFarmSalesApp() {
   // Restore session and active tab on page load / refresh!
   const nowInit = Date.now();
   const initLimitMs = getInactivityLimitMs();
-  const isWithinIdleLimit = (initLimitMs <= 0) || (appState.lastActivityAt && (nowInit - appState.lastActivityAt < initLimitMs));
+  let storedLastActivityAt = Number(appState.lastActivityAt) || 0;
+  try {
+    const sepActivityTs = Number(localStorage.getItem(LAST_ACTIVITY_STORAGE_KEY)) || 0;
+    if (sepActivityTs > storedLastActivityAt) {
+      storedLastActivityAt = sepActivityTs;
+      appState.lastActivityAt = sepActivityTs;
+    }
+  } catch (e) {}
+  const isWithinIdleLimit = (initLimitMs <= 0) || (storedLastActivityAt > 0 && (nowInit - storedLastActivityAt < initLimitMs));
   if (appState.isLoggedIn && isWithinIdleLimit && verifyActiveUserSession()) {
     loginOverlay.classList.add('hidden');
     appState.lastActivityAt = nowInit;
@@ -5264,7 +5301,7 @@ function initFarmSalesApp() {
     }
     const mins = Math.max(0, Math.min(1440, Math.round(Number(newMinutes) || 0)));
     appState.inactivityTimeoutMin = mins;
-    appState.lastActivityAt = Date.now();
+    appState.lastActivityAt = Date.now(); try { localStorage.setItem(STORAGE_KEY + '_last_activity_at', String(appState.lastActivityAt)); } catch (e) {}
     saveState(true);
     renderUsersAndPermissionsUI();
     if (mins <= 0) {
@@ -5507,7 +5544,7 @@ function initFarmSalesApp() {
       appState.activeUserId = 'admin';
       appState.activeSyncSubTab = 'farms_excel';
       appState.isLoggedIn = true;
-      appState.lastActivityAt = Date.now();
+      appState.lastActivityAt = Date.now(); try { localStorage.setItem(STORAGE_KEY + '_last_activity_at', String(appState.lastActivityAt)); } catch (e) {}
       loginErr.classList.add('hidden');
       loginOverlay.classList.add('hidden');
       syncBodyModalScrollLock();
@@ -5538,7 +5575,7 @@ function initFarmSalesApp() {
     appState.activeUserId = matchedUser.id;
     appState.activeSyncSubTab = (matchedUser.perms && (matchedUser.perms.admin || matchedUser.perms.showSyncExcel || matchedUser.perms.showSyncCloud)) ? 'farms_excel' : 'ui_prefs';
     appState.isLoggedIn = true;
-    appState.lastActivityAt = Date.now();
+    appState.lastActivityAt = Date.now(); try { localStorage.setItem(STORAGE_KEY + '_last_activity_at', String(appState.lastActivityAt)); } catch (e) {}
     loginErr.classList.add('hidden');
     loginOverlay.classList.add('hidden');
     syncBodyModalScrollLock();
@@ -6232,28 +6269,55 @@ function initFarmSalesApp() {
     document.getElementById('dailyTrialBalanceCard').scrollIntoView({ behavior: 'smooth' });
   });
 
-  // Date / Label change for current day + Interactive Add / Edit / Delete Day Boxes
-  document.getElementById('currentDayDateInput').addEventListener('change', (e) => {
-    if (!hasPermission('sales')) return;
-    if (isDayLocked(appState.currentDay)) {
-      showToast('🔒 هذا اليوم مقفل ومعتمد محاسبياً — لا يمكن تعديل اسم أو تاريخ اليوم إلا بعد فك القفل بواسطة مدير الموقع!', '🔒');
-      renderDailyView();
-      return;
-    }
-    const curD = appState.days[appState.currentDay];
-    curD.dateLabel = e.target.value.trim() || `اليوم ${appState.currentDay}`;
-    curD.labelUpdatedAt = Math.max(getSyncedNow(), (Number(curD.labelUpdatedAt) || 0) + 10);
-    if (typeof enqueueDeltaSyncEvent === 'function') {
-      enqueueDeltaSyncEvent('UPDATE_DAY_META', {
-        farmName: appState.farmName,
-        dayNum: appState.currentDay,
-        dateLabel: curD.dateLabel,
-        labelUpdatedAt: curD.labelUpdatedAt
-      });
-    }
-    saveState(true);
-    renderAll();
-  });
+  // Date / Label live input + change for current day (حماية فورية ضد ارتداد التاريخ أثناء الكتابة v105)
+  const currentDayDateInpEl = document.getElementById('currentDayDateInput');
+  if (currentDayDateInpEl) {
+    const syncCurrentDayDateLabelInMemory = (rawText) => {
+      const curD = appState.days[appState.currentDay];
+      if (!curD) return;
+      const nextLbl = String(rawText || '').trim() || `اليوم ${appState.currentDay}`;
+      curD.dateLabel = nextLbl;
+      curD.labelUpdatedAt = Math.max(getSyncedNow(), (Number(curD.labelUpdatedAt) || 0) + 10);
+      if (typeof enqueueDeltaSyncEvent === 'function') {
+        enqueueDeltaSyncEvent('UPDATE_DAY_META', {
+          farmName: appState.farmName,
+          dayNum: appState.currentDay,
+          dateLabel: curD.dateLabel,
+          labelUpdatedAt: curD.labelUpdatedAt
+        });
+      }
+      const d = appState.currentDay;
+      const dayLocked = isDayLocked(d);
+      const tblTitleEl = document.getElementById('tblDayTitle');
+      if (tblTitleEl) tblTitleEl.textContent = `يوم ${d} (${nextLbl})${dayLocked ? ' 🔒 [معتمد ومقفل]' : ''} - مزرعة ${appState.farmName}`;
+      const tbTitleEl = document.getElementById('tbDayTitle');
+      if (tbTitleEl) tbTitleEl.textContent = `يوم ${d}${dayLocked ? ' 🔒 [معتمد]' : ''} - مزرعة ${appState.farmName}`;
+      const liteDayLblEl = document.getElementById('liteBannerDayLabel');
+      if (liteDayLblEl) liteDayLblEl.textContent = `يوم ${d} (${nextLbl})`;
+    };
+
+    currentDayDateInpEl.addEventListener('input', (e) => {
+      if (!hasPermission('sales')) return;
+      if (isDayLocked(appState.currentDay)) {
+        renderDailyView();
+        return;
+      }
+      syncCurrentDayDateLabelInMemory(e.target.value);
+      debouncedSaveState();
+    });
+
+    currentDayDateInpEl.addEventListener('change', (e) => {
+      if (!hasPermission('sales')) return;
+      if (isDayLocked(appState.currentDay)) {
+        showToast('🔒 هذا اليوم مقفل ومعتمد محاسبياً — لا يمكن تعديل اسم أو تاريخ اليوم إلا بعد فك القفل بواسطة مدير الموقع!', '🔒');
+        renderDailyView();
+        return;
+      }
+      syncCurrentDayDateLabelInMemory(e.target.value);
+      saveState(true);
+      renderAll();
+    });
+  }
 
   const btnToggleLockEl = document.getElementById('btnToggleDayLock');
   if (btnToggleLockEl) {
@@ -9860,12 +9924,12 @@ function initFarmSalesApp() {
 
   // Pre-fetch and cache external style.css, vendor-loader.js, excel-template.js & the 6 modular ./js/*.js files (v86)
   const MODULAR_JS_SCRIPTS_ORDER = [
-    './js/core-state.js?v=104',
-    './js/accounting.js?v=104',
-    './js/storage-sync.js?v=104',
-    './js/excel-engine.js?v=104',
-    './js/print-export.js?v=104',
-    './js/ui-controllers.js?v=104'
+    './js/core-state.js?v=105',
+    './js/accounting.js?v=105',
+    './js/storage-sync.js?v=105',
+    './js/excel-engine.js?v=105',
+    './js/print-export.js?v=105',
+    './js/ui-controllers.js?v=105'
   ];
 
   async function preloadExternalAssetsForGoogleSitesEmbed() {
@@ -10074,14 +10138,14 @@ function initFarmSalesApp() {
       const bundledTplEl = cloneDoc.querySelector('#bundledGoogleSitesExcelTemplateJs');
       if (bundledTplEl) {
         const scTpl = document.createElement('script');
-        scTpl.setAttribute('src', './excel-template.js?v=104');
+        scTpl.setAttribute('src', './excel-template.js?v=105');
         bundledTplEl.replaceWith(scTpl);
       }
       const bundledStyleEl = cloneDoc.querySelector('#bundledGoogleSitesStyleCss');
       if (bundledStyleEl) {
         const lnk = document.createElement('link');
         lnk.setAttribute('rel', 'stylesheet');
-        lnk.setAttribute('href', './style.css?v=104');
+        lnk.setAttribute('href', './style.css?v=105');
         bundledStyleEl.replaceWith(lnk);
       }
     }

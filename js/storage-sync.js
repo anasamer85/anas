@@ -255,6 +255,73 @@ let firebaseEventSource = null;
 let lastFirebaseStreamPullAt = 0;
 let trailingFirebaseStreamTimer = null;
 const FIREBASE_STREAM_THROTTLE_MS = 1500;
+const RECENTLY_SYNCED_OUTBOX_TTL_MS = 30000;
+const recentlySyncedOutboxIds = new Map();
+let lastSelfPushedUpdatedAt = '';
+let lastSelfPushedAtMs = 0;
+let consecutiveNonShrinkingPushCount = 0;
+
+function pruneRecentlySyncedOutboxIds() {
+  const now = Date.now();
+  for (const [idKey, ts] of recentlySyncedOutboxIds.entries()) {
+    if (now - ts > RECENTLY_SYNCED_OUTBOX_TTL_MS) {
+      recentlySyncedOutboxIds.delete(idKey);
+    }
+  }
+}
+
+function markOutboxIdsAsRecentlySynced(idsCollection) {
+  if (!idsCollection) return;
+  pruneRecentlySyncedOutboxIds();
+  const now = Date.now();
+  const list = idsCollection instanceof Set ? Array.from(idsCollection) : (Array.isArray(idsCollection) ? idsCollection : []);
+  list.forEach(rawId => {
+    const strId = String(rawId || '').trim();
+    if (strId) recentlySyncedOutboxIds.set(strId, now);
+  });
+}
+
+function isOutboxIdRecentlySynced(rawId) {
+  const strId = String(rawId || '').trim();
+  if (!strId) return false;
+  const ts = recentlySyncedOutboxIds.get(strId);
+  if (!ts) return false;
+  if (Date.now() - ts > RECENTLY_SYNCED_OUTBOX_TTL_MS) {
+    recentlySyncedOutboxIds.delete(strId);
+    return false;
+  }
+  return true;
+}
+
+function computeActiveFarmRenderFingerprint() {
+  try {
+    const fName = String((appState && appState.farmName) || '').trim();
+    const curDay = Number((appState && appState.currentDay) || 1);
+    const visDays = Array.isArray(appState && appState.visibleDays) ? appState.visibleDays.join(',') : '1';
+    const mSig = Array.isArray(appState && appState.merchants)
+      ? appState.merchants.map(m => `${m.code}:${m.name}:${m.updatedAt || 0}`).join('|')
+      : '';
+    const uSig = Array.isArray(appState && appState.users)
+      ? appState.users.map(u => `${u.id}:${u.name}:${u.updatedAt || 0}`).join('|')
+      : '';
+    const archKeys = appState && appState.farmsArchive ? Object.keys(appState.farmsArchive).sort().join(',') : '';
+    const daysParts = [];
+    for (let d = 1; d <= 10; d++) {
+      const dm = appState && appState.days && appState.days[d];
+      if (!dm) continue;
+      const sArr = Array.isArray(dm.sales) ? dm.sales : [];
+      const pArr = Array.isArray(dm.pendingSales) ? dm.pendingSales : [];
+      const eArr = Array.isArray(dm.expenses) ? dm.expenses : [];
+      const sHash = sArr.map(r => `${r.id}@${r.updatedAt || 0}:${r.w1 || 0}:${r.w2 || 0}:${r.price || 0}:${r.cashSales || 0}:${r.transferSales || 0}:${r.creditSales || 0}:${r.debtCash || 0}:${r.debtTransfer || 0}`).join(',');
+      const pHash = pArr.map(r => `${r.id}@${r.updatedAt || 0}:${r.w1 || 0}:${r.custodyCash || 0}`).join(',');
+      const eHash = eArr.map(e => `${e.id}@${e.updatedAt || 0}:${e.amount || 0}:${e.category || ''}`).join(',');
+      daysParts.push(`d${d}:${dm.dateLabel || ''}:${dm.labelUpdatedAt || 0}:${dm.deliveredCash || 0}:${dm.carriedForwardCash || 0}:${dm.isLocked ? 1 : 0}:${dm.isHidden ? 1 : 0}|S[${sHash}]|P[${pHash}]|E[${eHash}]`);
+    }
+    return `${fName}#${curDay}#${visDays}#${appState.defaultPrice || 0}#${appState.defaultTip || 0}#${archKeys}#M[${mSig}]#U[${uSig}]#D[${daysParts.join(';')}]`;
+  } catch (e) {
+    return String(Date.now());
+  }
+}
 let liveBroadcastChannel = null;
 try {
   if (typeof BroadcastChannel !== 'undefined') {
@@ -1725,9 +1792,12 @@ async function performAtomicPreFetchMerge(rawUrl) {
     const remoteData = normalizeIncomingCloudPayload(rawParsed);
     const hasRemoteData = hasValidCloudStatePayload(remoteData);
     if (hasRemoteData) {
-      // دمج ذري مع تفضيل التعديلات المحلية الحديثة (preferCloud = false) لمنع مسح أو استبدال فواتير المندوبين الآخرين
+      // دمج ذري مع تفضيل التعديلات المحلية الحديثة (preferCloud = false) مع مقارنة بصمة المزرعة النشطة لتجنب إعادة الرسم غير الضرورية
+      const fpBeforePreMerge = computeActiveFarmRenderFingerprint();
       mergeCloudDataIntoLocal(remoteData, false);
-      renderAllPreservingActiveInputs();
+      if (computeActiveFarmRenderFingerprint() !== fpBeforePreMerge) {
+        renderAllPreservingActiveInputs();
+      }
     }
   } else {
     lastFetchedRawCloudDays = null;
@@ -1779,6 +1849,8 @@ async function pushDatabaseToCloud(silent = false, forcePush = false, skipPreFet
   }
 
   isCloudSyncInProgress = true;
+  let pushSucceeded = false;
+  const outboxCountBeforePush = Array.isArray(appState.syncOutbox) ? appState.syncOutbox.length : 0;
   try {
     const baseEndpoint = buildCloudEndpointUrl(url);
     const outboxBatch = Array.isArray(appState.syncOutbox) ? [...appState.syncOutbox] : [];
@@ -1811,16 +1883,23 @@ async function pushDatabaseToCloud(silent = false, forcePush = false, skipPreFet
           let parsedDelta = null;
           try { parsedDelta = JSON.parse(deltaResText); } catch (e) {}
           if (parsedDelta && parsedDelta.status === 'ok' && parsedDelta.mode === 'delta_sync') {
-            const sentIds = new Set(outboxBatch.map(ev => ev.id));
-            appState.syncOutbox = (appState.syncOutbox || []).filter(ev => !sentIds.has(ev.id));
+            const sentIds = new Set(outboxBatch.map(ev => ev && ev.id).filter(Boolean));
+            markOutboxIdsAsRecentlySynced(sentIds);
+            appState.syncOutbox = (appState.syncOutbox || []).filter(ev => ev && !sentIds.has(ev.id) && !isOutboxIdRecentlySynced(ev.id));
             if (Array.isArray(parsedDelta.incomingDeltaEvents) && parsedDelta.incomingDeltaEvents.length > 0) {
+              const fpBeforeDelta = computeActiveFarmRenderFingerprint();
               applyIncomingDeltaEvents(parsedDelta.incomingDeltaEvents);
-              renderAllPreservingActiveInputs();
+              if (computeActiveFarmRenderFingerprint() !== fpBeforeDelta) {
+                renderAllPreservingActiveInputs();
+              }
             }
             appState.lastDeltaSyncAt = Math.max(Number(appState.lastDeltaSyncAt) || 0, Number(parsedDelta.serverTs) || getSyncedNow());
             appState.pendingChanges = appState.syncOutbox.length;
             appState.lastExcelSync = `مزامنة جزئية فورية ⚡ (${new Date().toLocaleTimeString('ar-EG')})`;
-            saveState(false);
+            lastSelfPushedUpdatedAt = String(appState.updatedAt || '');
+            lastSelfPushedAtMs = Date.now();
+            pushSucceeded = true;
+            saveState(false, false, sentIds);
             if (liveBroadcastChannel) {
               try { liveBroadcastChannel.postMessage({ type: 'STATE_UPDATED', tabId: typeof TAB_INSTANCE_ID !== 'undefined' ? TAB_INSTANCE_ID : '', farmName: String(appState.farmName || '').trim(), updatedAt: appState.updatedAt }); } catch (e) {}
             }
@@ -1868,11 +1947,11 @@ async function pushDatabaseToCloud(silent = false, forcePush = false, skipPreFet
         const nowMsPatch = getSyncedNow();
         const nowIsoPatch = new Date(nowMsPatch).toISOString();
         appState.updatedAt = nowIsoPatch;
-        appState.schemaVersion = 104;
+        appState.schemaVersion = 105;
         syncActiveFarmIntoArchive();
 
         const patchObj = {
-          schemaVersion: 104,
+          schemaVersion: 105,
           updatedAt: nowIsoPatch,
           last_sync_timestamp: nowMsPatch,
           hasLocalEdits: true,
@@ -2015,11 +2094,15 @@ async function pushDatabaseToCloud(silent = false, forcePush = false, skipPreFet
         });
         if (patchRes.ok) {
           const sentIds = new Set(outboxBatch.map(ev => ev && ev.id).filter(Boolean));
-          appState.syncOutbox = (appState.syncOutbox || []).filter(ev => ev && !sentIds.has(ev.id));
+          markOutboxIdsAsRecentlySynced(sentIds);
+          appState.syncOutbox = (appState.syncOutbox || []).filter(ev => ev && !sentIds.has(ev.id) && !isOutboxIdRecentlySynced(ev.id));
           appState.lastDeltaSyncAt = nowMsPatch;
           appState.pendingChanges = appState.syncOutbox.length;
           appState.lastExcelSync = `مزامنة معزولة بالمزرعة Firebase PATCH ⚡ (${new Date().toLocaleTimeString('ar-EG')})`;
-          saveState(false);
+          lastSelfPushedUpdatedAt = nowIsoPatch;
+          lastSelfPushedAtMs = Date.now();
+          pushSucceeded = true;
+          saveState(false, false, sentIds);
           if (liveBroadcastChannel) {
             try {
               liveBroadcastChannel.postMessage({
@@ -2048,7 +2131,7 @@ async function pushDatabaseToCloud(silent = false, forcePush = false, skipPreFet
     const nowMs = getSyncedNow();
     const nowIso = new Date(nowMs).toISOString();
     appState.updatedAt = nowIso;
-    appState.schemaVersion = 104;
+    appState.schemaVersion = 105;
 
     const fullArchivePayload = {};
     if (appState.farmsArchive && typeof appState.farmsArchive === 'object') {
@@ -2061,7 +2144,7 @@ async function pushDatabaseToCloud(silent = false, forcePush = false, skipPreFet
     }
 
     const payloadStr = JSON.stringify({
-      schemaVersion: 104,
+      schemaVersion: 105,
       updatedAt: nowIso,
       last_sync_timestamp: nowMs,
       isSiteReset: Boolean(isExplicitFarmReset || isFactoryZeroWipe),
@@ -2120,10 +2203,14 @@ async function pushDatabaseToCloud(silent = false, forcePush = false, skipPreFet
     }
 
     const sentIdsFull = new Set(outboxBatch.map(ev => ev && ev.id).filter(Boolean));
-    appState.syncOutbox = (appState.syncOutbox || []).filter(ev => ev && !sentIdsFull.has(ev.id));
+    markOutboxIdsAsRecentlySynced(sentIdsFull);
+    appState.syncOutbox = (appState.syncOutbox || []).filter(ev => ev && !sentIdsFull.has(ev.id) && !isOutboxIdRecentlySynced(ev.id));
     appState.pendingChanges = appState.syncOutbox.length;
     appState.lastExcelSync = `مزامنة حية مؤكدة ✓ (${new Date().toLocaleTimeString('ar-EG')})`;
-    saveState(false);
+    lastSelfPushedUpdatedAt = nowIso;
+    lastSelfPushedAtMs = Date.now();
+    pushSucceeded = true;
+    saveState(false, false, sentIdsFull);
     if (liveBroadcastChannel) {
       try { liveBroadcastChannel.postMessage({ type: 'STATE_UPDATED', tabId: typeof TAB_INSTANCE_ID !== 'undefined' ? TAB_INSTANCE_ID : '', farmName: String(appState.farmName || '').trim(), updatedAt: nowIso }); } catch (e) {}
     }
@@ -2136,13 +2223,27 @@ async function pushDatabaseToCloud(silent = false, forcePush = false, skipPreFet
     return false;
   } finally {
     isCloudSyncInProgress = false;
-    if ((hasPendingPushWhileBusy || (Array.isArray(appState.syncOutbox) && appState.syncOutbox.length > 0)) && navigator.onLine && (appState.webhookUrl || getEmbeddedWebhookUrl())) {
-      hasPendingPushWhileBusy = false;
+    const outboxCountAfterPush = Array.isArray(appState.syncOutbox) ? appState.syncOutbox.length : 0;
+    const outboxShrank = pushSucceeded && (outboxCountBeforePush > 0) && (outboxCountAfterPush < outboxCountBeforePush);
+    if (outboxCountAfterPush === 0 || outboxShrank) {
+      consecutiveNonShrinkingPushCount = 0;
+    } else if (outboxCountAfterPush > 0) {
+      consecutiveNonShrinkingPushCount++;
+    }
+    // كابح أمان (Circuit Breaker v105): يمنع إعادة الجدولة اللانهائية إذا لم يتقلص حجم syncOutbox الفعلي
+    const canReschedule = Boolean(
+      navigator.onLine &&
+      (appState.webhookUrl || getEmbeddedWebhookUrl()) &&
+      (
+        hasPendingPushWhileBusy ||
+        (pushSucceeded && outboxCountAfterPush > 0 && outboxShrank && consecutiveNonShrinkingPushCount < 2)
+      )
+    );
+    hasPendingPushWhileBusy = false;
+    if (canReschedule) {
       setTimeout(() => {
         pushDatabaseToCloud(true, false, false);
-      }, 60);
-    } else {
-      hasPendingPushWhileBusy = false;
+      }, 200);
     }
   }
 }
@@ -2283,22 +2384,34 @@ async function pullDatabaseFromCloud(silent = false, skipPushIfEmpty = false, is
       }
 
       const hadUnsyncedLocalChanges = (Number(appState.pendingChanges) > 0 || (Array.isArray(appState.syncOutbox) && appState.syncOutbox.length > 0));
+      const incomingUpdatedAt = String(data.updatedAt || '');
+      // كتم الصدى الذاتي (Self-Echo Suppression): إذا كانت النبضة الخلفية تطابق آخر تحديث رفعناه للتو ولا توجد تعديلات معلقة، نتخطى الدمج وإعادة الرسم
+      if (isLiveBackgroundTick && !hadUnsyncedLocalChanges && incomingUpdatedAt && (incomingUpdatedAt === lastSelfPushedUpdatedAt || incomingUpdatedAt === prevUpdatedAt)) {
+        appState.lastDeltaSyncAt = Math.max(Number(appState.lastDeltaSyncAt) || 0, Date.parse(incomingUpdatedAt) || getSyncedNow());
+        return true;
+      }
+
+      const fpBeforePull = computeActiveFarmRenderFingerprint();
       mergeCloudDataIntoLocal(data, !hadUnsyncedLocalChanges);
-      appState.lastDeltaSyncAt = Math.max(Number(appState.lastDeltaSyncAt) || 0, Date.parse(String(data.updatedAt || '')) || getSyncedNow());
+      const fpAfterPull = computeActiveFarmRenderFingerprint();
+      const activeFarmDataChanged = (fpBeforePull !== fpAfterPull);
+      appState.lastDeltaSyncAt = Math.max(Number(appState.lastDeltaSyncAt) || 0, Date.parse(incomingUpdatedAt) || getSyncedNow());
       if (hadUnsyncedLocalChanges && navigator.onLine) {
         saveState(false);
         pushDatabaseToCloud(true, true, true);
       } else {
         appState.pendingChanges = 0;
-        appState.lastExcelSync = `متزامن لحظياً ✓ (${new Date().toLocaleTimeString('ar-EG')})`;
-        saveState(false);
+        if (activeFarmDataChanged || !isLiveBackgroundTick) {
+          appState.lastExcelSync = `متزامن لحظياً ✓ (${new Date().toLocaleTimeString('ar-EG')})`;
+          saveState(false);
+        }
       }
 
       if (!verifyActiveUserSession()) {
         return true;
       }
 
-      if (!isLiveBackgroundTick || data.updatedAt !== prevUpdatedAt) {
+      if (!isLiveBackgroundTick || activeFarmDataChanged) {
         renderAllPreservingActiveInputs();
       }
       if (!silent) showToast(`✅ تم سحب ودمج أحدث التعديلات والموازين من السحابة لمزرعة (${appState.farmName}) بنجاح!`, '☁️');
@@ -2382,6 +2495,14 @@ function triggerThrottledFirebaseStreamPull(packet = null) {
     if (!navigator.onLine || isCloudSyncInProgress || Number(appState.pendingChanges) > 0 || (Array.isArray(appState.syncOutbox) && appState.syncOutbox.length > 0) || (lastLocalMutationAt > 0 && (Date.now() - lastLocalMutationAt < 10000))) {
       return;
     }
+    // كتم صدى حدث patch/put العائد من نفس التحديث الذي رفعه هذا الجهاز للتو
+    const pktUpdAt = String((packet && packet.data && packet.data.updatedAt) || '').trim();
+    if (pktUpdAt && lastSelfPushedUpdatedAt && pktUpdAt === lastSelfPushedUpdatedAt) {
+      return;
+    }
+    if (lastSelfPushedAtMs > 0 && (Date.now() - lastSelfPushedAtMs < 3000) && (!pktUpdAt || pktUpdAt === lastSelfPushedUpdatedAt)) {
+      return;
+    }
     if (packet && packet.path === '/' && packet.data && hasValidCloudStatePayload(normalizeIncomingCloudPayload(packet.data))) {
       const incomingResetTs = Math.max(Number(packet.data.factoryZeroWipeAt) || 0, Number(packet.data.farmResetAt) || 0);
       const currentResetTs = Math.max(Number(appState.factoryZeroWipeAt) || 0, Number(appState.farmResetAt) || 0);
@@ -2389,10 +2510,14 @@ function triggerThrottledFirebaseStreamPull(packet = null) {
         pullDatabaseFromCloud(true, true, true);
         return;
       }
+      const fpBeforeStream = computeActiveFarmRenderFingerprint();
       mergeCloudDataIntoLocal(packet.data, false);
-      saveState(false);
-      if (verifyActiveUserSession()) {
-        renderAllPreservingActiveInputs();
+      const fpAfterStream = computeActiveFarmRenderFingerprint();
+      if (fpAfterStream !== fpBeforeStream) {
+        saveState(false);
+        if (verifyActiveUserSession()) {
+          renderAllPreservingActiveInputs();
+        }
       }
       return;
     }
@@ -2441,6 +2566,9 @@ function startLiveRealtimeSyncEngine() {
           }
           const packet = JSON.parse(evt.data);
           if (!packet || !packet.data) return;
+          const pktUpd = String((packet.data && packet.data.updatedAt) || '').trim();
+          if (pktUpd && lastSelfPushedUpdatedAt && pktUpd === lastSelfPushedUpdatedAt) return;
+          if (lastSelfPushedAtMs > 0 && (Date.now() - lastSelfPushedAtMs < 3000) && (!pktUpd || pktUpd === lastSelfPushedUpdatedAt)) return;
           triggerThrottledFirebaseStreamPull(packet);
         } catch (err) {}
       };
@@ -2608,7 +2736,7 @@ function buildCompactStateForLocalStorage(stateObj = appState) {
   }
   return {
     ...stateObj,
-    schemaVersion: 104,
+    schemaVersion: 105,
     farmsArchive: fullArchive
   };
 }
@@ -2632,7 +2760,7 @@ function mergeSyncOutboxArrays(localOutbox, otherOutbox) {
   return merged.length > 500 ? merged.slice(-500) : merged;
 }
 
-function mergeOtherTabLocalStorageBeforeWrite(storedRawObj, activeFarmKey, preferLocalTab = true) {
+function mergeOtherTabLocalStorageBeforeWrite(storedRawObj, activeFarmKey, preferLocalTab = true, purgeSentOutboxIds = null) {
   if (!storedRawObj || typeof storedRawObj !== 'object') return;
   normalizeIncomingCloudPayload(storedRawObj);
 
@@ -2711,10 +2839,18 @@ function mergeOtherTabLocalStorageBeforeWrite(storedRawObj, activeFarmKey, prefe
     const mergedUsers = mergeArraysById(appState.users || [], storedRawObj.users, mergedDelIds.users, 'id', !preferLocalTab);
     appState.users = mergedUsers.filter(u => u && u.id !== 'visitor' && (u.isSystem || !mergedDelIds.users.includes(u.id)));
   }
+  const purgeSet = purgeSentOutboxIds
+    ? (purgeSentOutboxIds instanceof Set ? purgeSentOutboxIds : new Set(Array.isArray(purgeSentOutboxIds) ? purgeSentOutboxIds : []))
+    : null;
   if (Array.isArray(storedRawObj.syncOutbox) && storedRawObj.syncOutbox.length > 0) {
-    // الاحتفاظ بأحداث المزارع الأخرى من طابور التبويب الآخر فقط
+    // الاحتفاظ بأحداث المزارع الأخرى من طابور التبويب الآخر فقط مع تجاهل أي حدث تم رفعه بالفعل (منع syncOutbox Resurrection Loop)
     const otherFarmEvents = storedRawObj.syncOutbox.filter(ev => {
-      const evFarm = String((ev && ev.payload && ev.payload.farmName) || '').trim();
+      if (!ev) return false;
+      const evId = String(ev.id || '').trim();
+      if (evId && ((purgeSet && purgeSet.has(evId)) || isOutboxIdRecentlySynced(evId))) {
+        return false;
+      }
+      const evFarm = String((ev.payload && ev.payload.farmName) || '').trim();
       return evFarm && evFarm !== activeFarmKey;
     });
     if (otherFarmEvents.length > 0) {
@@ -2782,15 +2918,23 @@ if (typeof window !== 'undefined') {
   window.applyCrossTabStorageSync = applyCrossTabStorageSync;
 }
 
-function saveState(incrementPending = true, skipCloudPreMerge = false) {
+function saveState(incrementPending = true, skipCloudPreMerge = false, purgeSentOutboxIds = null) {
+  if (purgeSentOutboxIds) {
+    markOutboxIdsAsRecentlySynced(purgeSentOutboxIds);
+    const pSet = purgeSentOutboxIds instanceof Set ? purgeSentOutboxIds : new Set(Array.isArray(purgeSentOutboxIds) ? purgeSentOutboxIds : []);
+    if (Array.isArray(appState.syncOutbox)) {
+      appState.syncOutbox = appState.syncOutbox.filter(ev => ev && !pSet.has(ev.id) && !isOutboxIdRecentlySynced(ev.id));
+    }
+  }
   if (incrementPending) {
+    consecutiveNonShrinkingPushCount = 0;
     localMutationEpoch++;
     lastLocalMutationAt = Date.now();
     appState.pendingChanges = (appState.pendingChanges || 0) + 1;
     appState.hasLocalEdits = true;
     appState.updatedAt = new Date(getSyncedNow()).toISOString();
   }
-  appState.schemaVersion = 104;
+  appState.schemaVersion = 105;
   deduplicateAllDaysInState(appState);
   // 1. تحديث لقطة المزرعة النشطة لهذا التبويب داخل farmsArchive
   syncActiveFarmIntoArchive();
@@ -2809,7 +2953,7 @@ function saveState(incrementPending = true, skipCloudPreMerge = false) {
       const existingRaw = localStorage.getItem(STORAGE_KEY);
       if (existingRaw) {
         const existingParsed = JSON.parse(existingRaw);
-        mergeOtherTabLocalStorageBeforeWrite(existingParsed, activeFarmKey, true);
+        mergeOtherTabLocalStorageBeforeWrite(existingParsed, activeFarmKey, true, purgeSentOutboxIds);
       }
     } catch (e) {}
   }
