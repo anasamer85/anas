@@ -726,16 +726,20 @@ function normalizeCloudOrLocalArray(val) {
   return [];
 }
 
+function hasValidCloudStatePayload(payload) {
+  if (!payload || typeof payload !== 'object') return false;
+  const hasArchive = Boolean(payload.farmsArchive && typeof payload.farmsArchive === 'object' && Object.keys(payload.farmsArchive).length > 0);
+  const hasDays = Boolean(payload.days && typeof payload.days === 'object');
+  const hasMerchants = Boolean(Array.isArray(payload.merchants) && payload.merchants.length > 0);
+  const hasUsers = Boolean(Array.isArray(payload.users) && payload.users.length > 0);
+  const hasExplicitFarm = Boolean(String(payload.farmName || '').trim());
+  return Boolean(hasArchive || hasDays || hasMerchants || hasUsers || hasExplicitFarm);
+}
+
 function normalizeIncomingCloudPayload(data) {
   if (!data || typeof data !== 'object') return data;
   if (data.days && typeof data.days === 'object') {
     data.days = ensureDaysSchemaIntact(data.days);
-  }
-  if (data.merchants !== undefined) {
-    data.merchants = normalizeCloudOrLocalArray(data.merchants);
-  }
-  if (data.users !== undefined) {
-    data.users = normalizeCloudOrLocalArray(data.users);
   }
   if (data.visibleDays !== undefined) {
     const vDays = normalizeCloudOrLocalArray(data.visibleDays).map(Number).filter(d => d >= 1 && d <= 10);
@@ -744,6 +748,8 @@ function normalizeIncomingCloudPayload(data) {
   if (data.deletedIds && typeof data.deletedIds === 'object') {
     data.deletedIds = ensureDeletedIdsStructure(data.deletedIds);
   }
+
+  // تطبيع أرشيف المزارع أولاً لاستخدامه عند الحاجة في استخراج دليل التجار إذا حذف Firebase مصفوفة merchants الفارغة
   const normalizedArchive = {};
   if (data.farmsArchive && typeof data.farmsArchive === 'object') {
     Object.keys(data.farmsArchive).forEach(fKey => {
@@ -757,9 +763,7 @@ function normalizeIncomingCloudPayload(data) {
         } else {
           fObj.days = ensureDaysSchemaIntact({});
         }
-        if (fObj.merchants !== undefined) {
-          fObj.merchants = normalizeCloudOrLocalArray(fObj.merchants);
-        }
+        fObj.merchants = fObj.merchants !== undefined ? normalizeCloudOrLocalArray(fObj.merchants) : [];
         if (fObj.visibleDays !== undefined) {
           const fv = normalizeCloudOrLocalArray(fObj.visibleDays).map(Number).filter(d => d >= 1 && d <= 10);
           fObj.visibleDays = fv.length > 0 ? fv : [1];
@@ -773,7 +777,33 @@ function normalizeIncomingCloudPayload(data) {
   }
   data.farmsArchive = normalizedArchive;
 
-  // التوافق الرجعي التلقائي (v103 Zero-Downtime Migration): ترحيل بيانات الجذر القديم (/days) إلى farmsArchive[cloudFarmName] عند الحاجة فقط
+  // ضمان أن data.merchants مصفوفة صالحة دائماً (v104: معالجة حذف Firebase للمصفوفات الفارغة عبر الاستخراج من merchantsRegistry أو farmsArchive أو [])
+  let resolvedMerchants = data.merchants !== undefined ? normalizeCloudOrLocalArray(data.merchants) : [];
+  if (resolvedMerchants.length === 0 && data.merchantsRegistry && typeof data.merchantsRegistry === 'object') {
+    resolvedMerchants = normalizeCloudOrLocalArray(data.merchantsRegistry);
+  }
+  if (resolvedMerchants.length === 0) {
+    const merchByCode = new Map();
+    Object.values(data.farmsArchive || {}).forEach(fObj => {
+      if (fObj && Array.isArray(fObj.merchants)) {
+        fObj.merchants.forEach(m => {
+          const c = Number(m && m.code);
+          if (c > 0 && m && m.name && !merchByCode.has(c)) {
+            merchByCode.set(c, m);
+          }
+        });
+      }
+    });
+    if (merchByCode.size > 0) {
+      resolvedMerchants = Array.from(merchByCode.values()).sort((a, b) => Number(a.code) - Number(b.code));
+    }
+  }
+  data.merchants = resolvedMerchants;
+
+  // ضمان تهيئة data.users دائماً كمصفوفة إذا غابت في الحمولة
+  data.users = data.users !== undefined ? normalizeCloudOrLocalArray(data.users) : [];
+
+  // التوافق الرجعي التلقائي (v103/v104 Zero-Downtime Migration): ترحيل بيانات الجذر القديم (/days) إلى farmsArchive[cloudFarmName] عند الحاجة فقط
   const rootFarmName = String(data.farmName ?? '').trim();
   const isLegacySchema = Number(data.schemaVersion || 0) < 103;
   const delFarms = (data.deletedIds && Array.isArray(data.deletedIds.farms)) ? data.deletedIds.farms.map(String) : [];
@@ -1214,16 +1244,20 @@ function sanitizeMergedTombstonesAgainstLiveData(localState, cloudData, mergedDe
     const lDelTs = Number(localDelTsMap.farms && localDelTsMap.farms[fnStr]) || 0;
     const cDelTs = Number(cloudDelTsMap.farms && cloudDelTsMap.farms[fnStr]) || 0;
     if (inC && !inL) {
-      const existsLocally = (String(localState.farmName || '').trim() === fnStr) || Boolean(localState.farmsArchive && localState.farmsArchive[fnStr]);
-      const lFarmTs = Math.max(Number(localState.lastFarmSwitchAt) || 0, localBulkTs);
+      const localArchSnap = localState.farmsArchive && localState.farmsArchive[fnStr];
+      const existsLocally = (String(localState.farmName || '').trim() === fnStr) || Boolean(localArchSnap);
+      const lArchUpdMs = localArchSnap ? (Date.parse(String(localArchSnap.updatedAt || '')) || 0) : 0;
+      const lFarmTs = Math.max(Number(localState.lastFarmSwitchAt) || 0, localBulkTs, lArchUpdMs);
       if (existsLocally && (cDelTs === 0 || lFarmTs >= cDelTs || Boolean(localState.hasLocalEdits))) {
         delete mergedDeletedTimestamps.farms[fnStr];
         return false;
       }
     }
     if (inL && !inC) {
-      const existsInCloud = (String(cloudData.farmName || '').trim() === fnStr) || Boolean(cloudData.farmsArchive && cloudData.farmsArchive[fnStr]);
-      const cFarmTs = Math.max(Number(cloudData.lastFarmSwitchAt) || 0, cloudBulkTs);
+      const cloudArchSnap = cloudData.farmsArchive && cloudData.farmsArchive[fnStr];
+      const existsInCloud = (String(cloudData.farmName || '').trim() === fnStr) || Boolean(cloudArchSnap);
+      const cArchUpdMs = cloudArchSnap ? (Date.parse(String(cloudArchSnap.updatedAt || '')) || 0) : 0;
+      const cFarmTs = Math.max(Number(cloudData.lastFarmSwitchAt) || 0, cloudBulkTs, cArchUpdMs);
       if (existsInCloud && ((lDelTs > 0 && cFarmTs > lDelTs) || (lDelTs === 0 && cFarmTs > 0))) {
         delete mergedDeletedTimestamps.farms[fnStr];
         return false;
@@ -1261,8 +1295,7 @@ if (typeof window !== 'undefined') {
 function mergeCloudDataIntoLocal(cloudData, preferCloud = true) {
   if (!cloudData || typeof cloudData !== 'object') return false;
   normalizeIncomingCloudPayload(cloudData);
-  const hasCloudArchive = Boolean(cloudData.farmsArchive && typeof cloudData.farmsArchive === 'object' && Object.keys(cloudData.farmsArchive).length > 0);
-  if ((!cloudData.days && !hasCloudArchive) || !cloudData.merchants) return false;
+  if (!hasValidCloudStatePayload(cloudData)) return false;
   // ضمان وجود المزرعة النشطة محلياً داخل farmsArchive قبل أي دمج
   ensureObjectActiveFarmInArchive(appState);
   if (Number(cloudData.schemaVersion || 0) < 103) {
@@ -1419,6 +1452,53 @@ function mergeCloudDataIntoLocal(cloudData, preferCloud = true) {
     };
   };
 
+  // حساب حالة المتصفح الجديد/المخفي (isLocalEffectivelyFresh) قبل دمج cloudData.farmsArchive في appState.farmsArchive (v104)
+  const localArchiveCountBeforeMerge = Object.keys(appState.farmsArchive || {}).length;
+  const hasRecentLocalDeletions = Boolean(
+    appState.hasLocalEdits && (
+      localDel.sales.length > 0 ||
+      localDel.pendingSales.length > 0 ||
+      localDel.expenses.length > 0 ||
+      Number(appState.pendingChanges) > 0
+    )
+  );
+  const hasLocalFarmOrArchive = Boolean(
+    (localFarmName && Number(appState.lastFarmSwitchAt) > 0) ||
+    localArchiveCountBeforeMerge > 0
+  );
+  const totalCloudArchiveMovements = Object.values(cloudData.farmsArchive || {}).reduce(
+    (acc, fObj) => acc + (fObj && fObj.days ? countMovements(fObj.days) : 0),
+    0
+  );
+  const totalCloudMovementsAll = cloudMovementsCount + totalCloudArchiveMovements;
+  const isLocalEffectivelyFresh = !hasLocalFarmOrArchive && (localMovementsCount === 0) && !hasRecentLocalDeletions && !Number(appState.lastFarmSwitchAt) && (
+    !appState.hasLocalEdits ||
+    localResetAt === 0 ||
+    (totalCloudMovementsAll > 0 && !isTimestampSignificantlyNewer(localResetAt, Math.max(cloudResetAt, cloudMaxAddedAt), CLOCK_SKEW_BUFFER_MS))
+  );
+
+  if (isLocalEffectivelyFresh && !appState.hasLocalEdits && (totalCloudMovementsAll > 0 || Object.keys(cloudData.farmsArchive || {}).length > 0)) {
+    // تنظيف سجل المحذوفات المحلي للمتصفح الجديد/المخفي من أي معرفات حية قادمة من السحابة (الجذر + farmsArchive)
+    const scrubDeletedFromDaysMap = (dMap) => {
+      if (!dMap || typeof dMap !== 'object') return;
+      for (let d = 1; d <= 10; d++) {
+        const cd = dMap[d];
+        if (!cd) continue;
+        const cSaleIds = new Set((cd.sales || []).map(r => r && r.id !== undefined ? String(r.id) : ''));
+        const cPendIds = new Set((cd.pendingSales || []).map(r => r && r.id !== undefined ? String(r.id) : ''));
+        const cExpIds = new Set((cd.expenses || []).map(e => e && e.id !== undefined ? String(e.id) : ''));
+        mergedDeletedIds.sales = mergedDeletedIds.sales.filter(id => !cSaleIds.has(String(id)));
+        mergedDeletedIds.pendingSales = mergedDeletedIds.pendingSales.filter(id => !cPendIds.has(String(id)));
+        mergedDeletedIds.expenses = mergedDeletedIds.expenses.filter(id => !cExpIds.has(String(id)));
+      }
+    };
+    scrubDeletedFromDaysMap(cloudData.days);
+    Object.values(cloudData.farmsArchive || {}).forEach(fObj => {
+      if (fObj && fObj.days) scrubDeletedFromDaysMap(fObj.days);
+    });
+    appState.deletedIds = mergedDeletedIds;
+  }
+
   // اتحاد تراكمي (Additive Union) لجميع المزارع الموجودة في الذاكرة المحلية والسحابة مع الاحتفاظ بأي مزرعة محلية حتى لو لم تكن موجودة في cloudData.farmsArchive
   const localState = appState;
   const mergedArchive = {};
@@ -1449,61 +1529,39 @@ function mergeCloudDataIntoLocal(cloudData, preferCloud = true) {
   });
   appState.farmsArchive = mergedArchive;
 
-  // المتصفح يُعتبر جديداً/فارغاً فقط إذا لم يكن لديه تعديلات أو حذف محلي معلّق، وكان عدد حركاته المحلية = 0 تماماً، ولم تكن هناك مزرعة منشأة أو محفوظة في الأرشيف
-  const hasRecentLocalDeletions = Boolean(
-    appState.hasLocalEdits && (
-      localDel.sales.length > 0 ||
-      localDel.pendingSales.length > 0 ||
-      localDel.expenses.length > 0 ||
-      Number(appState.pendingChanges) > 0
-    )
-  );
-  const archiveFarmsCount = Object.keys(appState.farmsArchive || {}).length;
-  const hasLocalFarmOrArchive = Boolean(
-    (localFarmName && Number(appState.lastFarmSwitchAt) > 0) ||
-    archiveFarmsCount > 0
-  );
-  // منع هدم المزارع الفارغة: إذا كان appState.farmName موجوداً و lastFarmSwitchAt > 0 أو توجد مزارع في farmsArchive، يكون isLocalEffectivelyFresh = false قطعاً
-  const isLocalEffectivelyFresh = !hasLocalFarmOrArchive && (localMovementsCount === 0) && !hasRecentLocalDeletions && !Number(appState.lastFarmSwitchAt) && (
-    !appState.hasLocalEdits ||
-    localResetAt === 0 ||
-    (cloudMovementsCount > 0 && !isTimestampSignificantlyNewer(localResetAt, Math.max(cloudResetAt, cloudMaxAddedAt), CLOCK_SKEW_BUFFER_MS))
-  );
-
-  if (isLocalEffectivelyFresh && !appState.hasLocalEdits && cloudMovementsCount > 0) {
-    // تنظيف سجل المحذوفات المحلي للمتصفح الجديد الذي لم يجرِ أي تعديلات محلية من أي معرفات موجودة فعلياً في السحابة
-    for (let d = 1; d <= 10; d++) {
-      const cd = cloudData.days && cloudData.days[d];
-      if (!cd) continue;
-      const cSaleIds = new Set((cd.sales || []).map(r => r && r.id !== undefined ? String(r.id) : ''));
-      const cPendIds = new Set((cd.pendingSales || []).map(r => r && r.id !== undefined ? String(r.id) : ''));
-      const cExpIds = new Set((cd.expenses || []).map(e => e && e.id !== undefined ? String(e.id) : ''));
-      mergedDeletedIds.sales = mergedDeletedIds.sales.filter(id => !cSaleIds.has(String(id)));
-      mergedDeletedIds.pendingSales = mergedDeletedIds.pendingSales.filter(id => !cPendIds.has(String(id)));
-      mergedDeletedIds.expenses = mergedDeletedIds.expenses.filter(id => !cExpIds.has(String(id)));
-    }
-    appState.deletedIds = mergedDeletedIds;
-  }
-
   // دمج دليل التجار الموحد عالمياً لجميع المزارع
-  appState.merchants = mergeArraysById(appState.merchants, cloudData.merchants, mergedDeletedIds.merchants, 'code', preferCloud)
+  appState.merchants = mergeArraysById(appState.merchants, cloudData.merchants || [], mergedDeletedIds.merchants, 'code', preferCloud)
     .sort((a, b) => Number(a.code) - Number(b.code));
 
-  // معمارية العزل الصارم (Strict Farm Isolation v103):
+  // معمارية العزل الصارم والاسترجاع التلقائي للمتصفح الجديد/المخفي (v104):
   // جميع المزارع دُمجت بشكل مستقل تماماً داخل appState.farmsArchive[fKey] أعلاه.
-  // نختار المزرعة النشطة لهذا التبويب فقط (دون خطفها أبداً من تبويب/جهاز آخر)، ثم نعيد تعبئة appState.days حصرياً من appState.farmsArchive[activeLocalFarmName].days
+  // في المتصفح الجديد أو المخفي (sessionStorage و localFarmName فارغتان)، نرتب liveArchiveKeys تنازلياً حسب أحدث updatedAt ثم عدد الحركات ونفعل أحدث مزرعة تلقائياً.
   const liveArchiveKeys = Object.keys(appState.farmsArchive || {}).filter(k => k && String(k).trim() && !delFarmsSet.has(k));
-  const preferredTabFarm = (typeof getTabSessionFarmName === 'function' ? getTabSessionFarmName() : '') || localFarmName;
+  const sortedLiveArchiveKeys = [...liveArchiveKeys].sort((a, b) => {
+    const snapA = appState.farmsArchive[a] || {};
+    const snapB = appState.farmsArchive[b] || {};
+    const tsA = Date.parse(String(snapA.updatedAt || '')) || getMaxAddedAcrossDays(snapA.days, 0) || 0;
+    const tsB = Date.parse(String(snapB.updatedAt || '')) || getMaxAddedAcrossDays(snapB.days, 0) || 0;
+    if (tsB !== tsA) return tsB - tsA;
+    const movA = countMovements(snapA.days);
+    const movB = countMovements(snapB.days);
+    return movB - movA;
+  });
+
+  const tabSessionFarm = typeof getTabSessionFarmName === 'function' ? getTabSessionFarmName() : '';
+  const preferredTabFarm = tabSessionFarm || localFarmName;
+  const isFreshAutoSelect = !tabSessionFarm && !localFarmName;
 
   let activeLocalFarmName = '';
   if (preferredTabFarm && appState.farmsArchive[preferredTabFarm] && !delFarmsSet.has(preferredTabFarm)) {
     activeLocalFarmName = preferredTabFarm;
   } else if (localFarmName && appState.farmsArchive[localFarmName] && !delFarmsSet.has(localFarmName)) {
     activeLocalFarmName = localFarmName;
+  } else if (sortedLiveArchiveKeys.length > 0) {
+    // في المتصفح الجديد أو المخفي نختار أحدث مزرعة في الأرشيف تلقائياً
+    activeLocalFarmName = sortedLiveArchiveKeys[0];
   } else if (cloudFarmName && appState.farmsArchive[cloudFarmName] && !delFarmsSet.has(cloudFarmName)) {
     activeLocalFarmName = cloudFarmName;
-  } else if (liveArchiveKeys.length > 0) {
-    activeLocalFarmName = liveArchiveKeys[0];
   }
 
   if (activeLocalFarmName && appState.farmsArchive[activeLocalFarmName]) {
@@ -1521,7 +1579,7 @@ function mergeCloudDataIntoLocal(cloudData, preferCloud = true) {
     appState.currentDay = appState.visibleDays.includes(savedTabDay) ? savedTabDay : (appState.visibleDays[0] || 1);
     appState.factoryZeroWipeAt = 0;
     if (typeof persistTabSessionSelection === 'function') {
-      persistTabSessionSelection(appState.farmName, appState.currentDay, false);
+      persistTabSessionSelection(appState.farmName, appState.currentDay, isFreshAutoSelect);
     }
   } else if (isLocalEffectivelyFresh && cloudFarmName && !delFarmsSet.has(cloudFarmName) && cloudData.days) {
     appState.farmName = cloudFarmName;
@@ -1665,7 +1723,7 @@ async function performAtomicPreFetchMerge(rawUrl) {
       lastFetchedRawCloudDays = JSON.parse(JSON.stringify(rawParsed.days));
     }
     const remoteData = normalizeIncomingCloudPayload(rawParsed);
-    const hasRemoteData = Boolean(remoteData && (remoteData.days || (remoteData.farmsArchive && Object.keys(remoteData.farmsArchive).length > 0)) && remoteData.merchants);
+    const hasRemoteData = hasValidCloudStatePayload(remoteData);
     if (hasRemoteData) {
       // دمج ذري مع تفضيل التعديلات المحلية الحديثة (preferCloud = false) لمنع مسح أو استبدال فواتير المندوبين الآخرين
       mergeCloudDataIntoLocal(remoteData, false);
@@ -1810,11 +1868,11 @@ async function pushDatabaseToCloud(silent = false, forcePush = false, skipPreFet
         const nowMsPatch = getSyncedNow();
         const nowIsoPatch = new Date(nowMsPatch).toISOString();
         appState.updatedAt = nowIsoPatch;
-        appState.schemaVersion = 103;
+        appState.schemaVersion = 104;
         syncActiveFarmIntoArchive();
 
         const patchObj = {
-          schemaVersion: 103,
+          schemaVersion: 104,
           updatedAt: nowIsoPatch,
           last_sync_timestamp: nowMsPatch,
           hasLocalEdits: true,
@@ -1990,7 +2048,7 @@ async function pushDatabaseToCloud(silent = false, forcePush = false, skipPreFet
     const nowMs = getSyncedNow();
     const nowIso = new Date(nowMs).toISOString();
     appState.updatedAt = nowIso;
-    appState.schemaVersion = 103;
+    appState.schemaVersion = 104;
 
     const fullArchivePayload = {};
     if (appState.farmsArchive && typeof appState.farmsArchive === 'object') {
@@ -2003,7 +2061,7 @@ async function pushDatabaseToCloud(silent = false, forcePush = false, skipPreFet
     }
 
     const payloadStr = JSON.stringify({
-      schemaVersion: 103,
+      schemaVersion: 104,
       updatedAt: nowIso,
       last_sync_timestamp: nowMs,
       isSiteReset: Boolean(isExplicitFarmReset || isFactoryZeroWipe),
@@ -2105,6 +2163,8 @@ async function pullDatabaseFromCloud(silent = false, skipPushIfEmpty = false, is
     return false;
   }
   const pullStartEpoch = localMutationEpoch;
+  hasAttemptedInitialCloudPull = true;
+  lastCloudPullError = '';
   try {
     const isFirebase = url.includes('firebaseio.com') || url.includes('firebasedatabase.app');
 
@@ -2158,8 +2218,8 @@ async function pullDatabaseFromCloud(silent = false, skipPushIfEmpty = false, is
       return true;
     }
 
-    // 2. التوافق التلقائي الرجعي (Auto-Fallback) للسحب الكامل (Firebase JSON أو GAS Full Snapshot — يدعم v103 المعزول بـ farmsArchive بدون الحاجة لوجود /days في الجذر)
-    const hasPullPayloadData = Boolean(data && (data.days || (data.farmsArchive && Object.keys(data.farmsArchive).length > 0)) && data.merchants);
+    // 2. التوافق التلقائي الرجعي (Auto-Fallback) للسحب الكامل (Firebase JSON أو GAS Full Snapshot — يدعم v104 المعزول بـ farmsArchive حتى عند غياب /days أو /merchants في الجذر)
+    const hasPullPayloadData = hasValidCloudStatePayload(data);
     if (hasPullPayloadData) {
       const prevUpdatedAt = appState.updatedAt;
       const cloudResetTs = Math.max(
@@ -2168,15 +2228,21 @@ async function pullDatabaseFromCloud(silent = false, skipPushIfEmpty = false, is
         data.isSiteReset ? (Number(data.last_sync_timestamp) || Date.parse(String(data.updatedAt || '')) || 0) : 0
       );
       const localResetTs = Math.max(Number(appState.factoryZeroWipeAt) || 0, Number(appState.farmResetAt) || 0);
-      const cloudMovCnt = countMovementsInDays(data.days);
       const cloudArchKeys = Object.keys(data.farmsArchive || {});
+      const cloudArchiveMovCnt = Object.values(data.farmsArchive || {}).reduce(
+        (sum, fObj) => sum + (fObj && fObj.days ? countMovementsInDays(fObj.days) : 0),
+        0
+      );
+      const cloudMovCnt = countMovementsInDays(data.days) + cloudArchiveMovCnt;
+      // يمنع مسح الحالة المحلية نهائياً ما دام في الأرشيف السحابي أي مزرعة (cloudArchKeys.length === 0 شرط إجباري)
       const isCloudWipedOrReset = Boolean(
-        cloudResetTs > localResetTs &&
+        cloudArchKeys.length === 0 &&
         cloudMovCnt === 0 &&
+        cloudResetTs > localResetTs &&
         (
           Number(data.factoryZeroWipeAt) > Number(appState.factoryZeroWipeAt || 0) ||
-          (Boolean(data.isSiteReset) && cloudArchKeys.length === 0) ||
-          (Number(data.farmResetAt) > Number(appState.farmResetAt || 0) && cloudArchKeys.length === 0)
+          Boolean(data.isSiteReset) ||
+          Number(data.farmResetAt) > Number(appState.farmResetAt || 0)
         )
       );
 
@@ -2242,11 +2308,14 @@ async function pullDatabaseFromCloud(silent = false, skipPushIfEmpty = false, is
     }
   } catch (err) {
     if (err.status === 401 || err.status === 403) {
-      if (!silent) showToast('❌ فشل الاتصال: الرمز السري لـ Firebase (Secret) غير صحيح!', '❌');
+      lastCloudPullError = '❌ فشل الاتصال بقاعدة بيانات Firebase (HTTP ' + err.status + '): الرمز السري (Database Secret) غير صحيح أو لا توجد صلاحية للقراءة!';
+      if (!silent) showToast(lastCloudPullError, '❌');
     } else if (err.status === 404) {
-      if (!silent) showToast('❌ فشل الاتصال: مسار قاعدة البيانات غير موجود!', '❌');
+      lastCloudPullError = '❌ فشل الاتصال: مسار قاعدة البيانات غير موجود (HTTP 404) — تأكد من صحة رابط السحابة!';
+      if (!silent) showToast(lastCloudPullError, '❌');
     } else {
-      if (!silent) showToast('❌ تعذر قراءة بيانات السحابة! تأكد من جودة الإنترنت أو صحة الرابط.', '⚠️');
+      lastCloudPullError = '⚠️ تعذر قراءة بيانات السحابة حالياً — تأكد من جودة الإنترنت أو صحة رابط السحابة والرمز السري.';
+      if (!silent) showToast(lastCloudPullError, '⚠️');
     }
   }
   return false;
@@ -2313,7 +2382,7 @@ function triggerThrottledFirebaseStreamPull(packet = null) {
     if (!navigator.onLine || isCloudSyncInProgress || Number(appState.pendingChanges) > 0 || (Array.isArray(appState.syncOutbox) && appState.syncOutbox.length > 0) || (lastLocalMutationAt > 0 && (Date.now() - lastLocalMutationAt < 10000))) {
       return;
     }
-    if (packet && packet.path === '/' && packet.data && (packet.data.days || (packet.data.farmsArchive && Object.keys(packet.data.farmsArchive).length > 0)) && packet.data.merchants) {
+    if (packet && packet.path === '/' && packet.data && hasValidCloudStatePayload(normalizeIncomingCloudPayload(packet.data))) {
       const incomingResetTs = Math.max(Number(packet.data.factoryZeroWipeAt) || 0, Number(packet.data.farmResetAt) || 0);
       const currentResetTs = Math.max(Number(appState.factoryZeroWipeAt) || 0, Number(appState.farmResetAt) || 0);
       if (incomingResetTs > currentResetTs || packet.data.isSiteReset) {
@@ -2539,7 +2608,7 @@ function buildCompactStateForLocalStorage(stateObj = appState) {
   }
   return {
     ...stateObj,
-    schemaVersion: 103,
+    schemaVersion: 104,
     farmsArchive: fullArchive
   };
 }
@@ -2721,7 +2790,7 @@ function saveState(incrementPending = true, skipCloudPreMerge = false) {
     appState.hasLocalEdits = true;
     appState.updatedAt = new Date(getSyncedNow()).toISOString();
   }
-  appState.schemaVersion = 103;
+  appState.schemaVersion = 104;
   deduplicateAllDaysInState(appState);
   // 1. تحديث لقطة المزرعة النشطة لهذا التبويب داخل farmsArchive
   syncActiveFarmIntoArchive();

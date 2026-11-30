@@ -91,6 +91,8 @@ if (typeof window !== 'undefined') {
 const EMBEDDED_CLOUD_WEBHOOK_URL = '';
 const EMBEDDED_DEFAULT_FARM_NAME = '';
 let isInitialCloudPullPending = false;
+let hasAttemptedInitialCloudPull = false;
+let lastCloudPullError = '';
 
 // =========================================================================
 // ENCRYPTED LOGIN-BOUND CLOUD WEBHOOK VAULT ENGINE (v70)
@@ -988,7 +990,15 @@ function ensureDeletedTimestampsStructure(obj) {
 }
 
 function applyParsedStateObject(parsed) {
-  if (!parsed || (!parsed.days && (!parsed.farmsArchive || Object.keys(parsed.farmsArchive).length === 0)) || !parsed.merchants) return false;
+  if (!parsed || typeof parsed !== 'object') return false;
+  const hasParsedArchive = Boolean(parsed.farmsArchive && typeof parsed.farmsArchive === 'object' && Object.keys(parsed.farmsArchive).length > 0);
+  const hasParsedDays = Boolean(parsed.days && typeof parsed.days === 'object');
+  const hasParsedMerchants = Boolean(Array.isArray(parsed.merchants) && parsed.merchants.length > 0);
+  const hasParsedUsers = Boolean(Array.isArray(parsed.users) && parsed.users.length > 0);
+  if (!hasParsedArchive && !hasParsedDays && !hasParsedMerchants && !hasParsedUsers) return false;
+  if (!Array.isArray(parsed.merchants)) {
+    parsed.merchants = (parsed.merchants && typeof parsed.merchants === 'object') ? Object.values(parsed.merchants).filter(Boolean) : [];
+  }
   if (!parsed.farmsArchive || typeof parsed.farmsArchive !== 'object') {
     parsed.farmsArchive = {};
   }
@@ -1010,7 +1020,7 @@ function applyParsedStateObject(parsed) {
   }
   const savedWebhook = (getEmbeddedWebhookUrl() || parsed.webhookUrl || appState.webhookUrl || '').trim();
   appState = { ...getDefaultState(), ...parsed, webhookUrl: savedWebhook };
-  appState.schemaVersion = 103;
+  appState.schemaVersion = 104;
   appState.deletedIds = ensureDeletedIdsStructure(appState.deletedIds);
   appState.deletedTimestamps = ensureDeletedTimestampsStructure(appState.deletedTimestamps);
   if (!Array.isArray(appState.syncOutbox)) appState.syncOutbox = [];

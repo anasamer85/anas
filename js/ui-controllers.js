@@ -3914,22 +3914,54 @@ function checkAndEnforceNewFarmCreationModal() {
     const embeddedFarm = getEmbeddedDefaultFarmName();
     const delFarms = (appState.deletedIds && Array.isArray(appState.deletedIds.farms)) ? appState.deletedIds.farms : [];
     const archiveKeys = Object.keys(appState.farmsArchive || {}).filter(k => k && String(k).trim() && !delFarms.includes(k));
-    if (embeddedFarm && !delFarms.includes(embeddedFarm)) {
+    if (archiveKeys.length > 0) {
+      // اختيار أحدث مزرعة في الأرشيف تلقائياً
+      const sortedKeys = [...archiveKeys].sort((a, b) => {
+        const tsA = Date.parse(String((appState.farmsArchive[a] && appState.farmsArchive[a].updatedAt) || '')) || 0;
+        const tsB = Date.parse(String((appState.farmsArchive[b] && appState.farmsArchive[b].updatedAt) || '')) || 0;
+        return tsB - tsA;
+      });
+      activateFarmFromArchive(sortedKeys[0]);
+    } else if (embeddedFarm && !delFarms.includes(embeddedFarm)) {
       appState.farmName = embeddedFarm;
       syncActiveFarmIntoArchive();
-    } else if (archiveKeys.length > 0) {
-      activateFarmFromArchive(archiveKeys[0]);
     }
   }
+
+  const savedUrl = (appState.webhookUrl || getEmbeddedWebhookUrl() || '').trim();
   const hasActiveFarm = Boolean(String(appState.farmName ?? '').trim());
+  const statusEl = document.getElementById('forceCloudSyncStatusMsg');
+
+  // في حال تسجيل الدخول من متصفح جديد/مخفي ووجود رابط سحابة صالح لم يُسحب بعد، نُطلق السحب التلقائي فوراً بدلاً من فرض إنشاء مزرعة جديدة
+  if (appState.isLoggedIn && !hasActiveFarm && !isInitialCloudPullPending && savedUrl && savedUrl.startsWith('http') && navigator.onLine && !hasAttemptedInitialCloudPull) {
+    isInitialCloudPullPending = true;
+    overlay.classList.remove('hidden');
+    syncBodyModalScrollLock();
+    if (statusEl) {
+      statusEl.textContent = '⏳ جاري استرجاع المزارع والبيانات من السحابة تلقائياً...';
+      statusEl.className = 'p-2.5 rounded-xl text-xs font-extrabold text-center bg-sky-100 text-sky-900 border border-sky-300';
+      statusEl.classList.remove('hidden');
+    }
+    pullDatabaseFromCloud(true, true).finally(() => {
+      isInitialCloudPullPending = false;
+      checkAndEnforceNewFarmCreationModal();
+      renderAll(true);
+    });
+    return;
+  }
+
   const shouldForceCreate = Boolean(appState.isLoggedIn && !hasActiveFarm && !isInitialCloudPullPending);
   overlay.classList.toggle('hidden', !shouldForceCreate);
   syncBodyModalScrollLock();
   if (shouldForceCreate) {
     const inpUrl = document.getElementById('inpForceCloudWebhookUrl');
-    const savedUrl = (appState.webhookUrl || getEmbeddedWebhookUrl() || '').trim();
     if (inpUrl && !inpUrl.value && savedUrl) {
       inpUrl.value = savedUrl;
+    }
+    if (statusEl && lastCloudPullError) {
+      statusEl.textContent = lastCloudPullError;
+      statusEl.className = 'p-2.5 rounded-xl text-xs font-extrabold text-center bg-rose-100 text-rose-900 border border-rose-400';
+      statusEl.classList.remove('hidden');
     }
     const inp = document.getElementById('inpForceNewFarmName');
     const activeEl = document.activeElement;
@@ -4874,17 +4906,68 @@ function updateLiveFormCalculation() {
   }
 }
 
+function extractCloudWebhookFromUrlQuery() {
+  try {
+    if (typeof window === 'undefined' || !window.location || !window.location.search) return '';
+    const params = new URLSearchParams(window.location.search);
+    const raw = (params.get('cloud') || params.get('webhook') || '').trim();
+    if (raw && raw.startsWith('http')) {
+      return raw;
+    }
+  } catch (e) {}
+  return '';
+}
+
 function initFarmSalesApp() {
   if (window.__farmAppInitialized) return;
   window.__farmAppInitialized = true;
   initVirtualPosNumpadController();
   const loadedFromLocal = loadState();
+
+  // دعم قراءة رابط السحابة الاختياري من معامل الرابط (?cloud=... أو ?webhook=...) وحفظه تلقائياً للمتصفح الجديد أو المخفي
+  const queryCloudUrl = extractCloudWebhookFromUrlQuery();
+  if (queryCloudUrl) {
+    appState.webhookUrl = queryCloudUrl;
+    window.EMBEDDED_CLOUD_WEBHOOK_URL = queryCloudUrl;
+    const parts = splitFirebaseUrlAndSecret(queryCloudUrl);
+    if (parts.firebaseUrl) appState.firebaseUrl = parts.firebaseUrl;
+    if (parts.firebaseSecret) appState.firebaseSecret = parts.firebaseSecret;
+    try {
+      localStorage.setItem(STORAGE_KEY + '_webhook_url', queryCloudUrl);
+      if (appState.firebaseUrl) {
+        localStorage.setItem(STORAGE_KEY + '_firebase_url', appState.firebaseUrl);
+        localStorage.setItem('firebase_url', appState.firebaseUrl);
+      }
+      if (appState.firebaseSecret) {
+        localStorage.setItem(STORAGE_KEY + '_firebase_secret', appState.firebaseSecret);
+        localStorage.setItem('firebase_secret', appState.firebaseSecret);
+      }
+    } catch (e) {}
+  }
+
   unifyGlobalMerchantsRegistry();
   const hasWebhookNow = Boolean((appState.webhookUrl || getEmbeddedWebhookUrl()) && navigator.onLine);
   if (hasWebhookNow && !String(appState.farmName || '').trim()) {
     isInitialCloudPullPending = true;
   }
   renderAll(true);
+
+  const runInitialCloudPullSequence = () => {
+    if ((appState.webhookUrl || getEmbeddedWebhookUrl()) && navigator.onLine) {
+      isInitialCloudPullPending = true;
+      pullDatabaseFromCloud(true, true).finally(() => {
+        isInitialCloudPullPending = false;
+        checkAndEnforceNewFarmCreationModal();
+        renderAll(true);
+      });
+    } else {
+      isInitialCloudPullPending = false;
+      checkAndEnforceNewFarmCreationModal();
+    }
+    window.buildEmbeddedGoogleSitesHtml = buildEmbeddedGoogleSitesHtml;
+    startLiveRealtimeSyncEngine();
+  };
+
   if (!loadedFromLocal) {
     loadFromIndexedDBAsync().then((idbState) => {
       const wasLoggedInNow = Boolean(appState.isLoggedIn);
@@ -4897,44 +4980,13 @@ function initFarmSalesApp() {
         }
         renderAll();
       }
-      if ((appState.webhookUrl || getEmbeddedWebhookUrl()) && navigator.onLine) {
-        isInitialCloudPullPending = !String(appState.farmName || '').trim();
-        pullDatabaseFromCloud(true, true).finally(() => {
-          isInitialCloudPullPending = false;
-          checkAndEnforceNewFarmCreationModal();
-          renderAll(true);
-        });
-      } else {
-        isInitialCloudPullPending = false;
-        checkAndEnforceNewFarmCreationModal();
-      }
-      window.buildEmbeddedGoogleSitesHtml = buildEmbeddedGoogleSitesHtml;
-      startLiveRealtimeSyncEngine();
+      runInitialCloudPullSequence();
     }).catch(() => {
-      if ((appState.webhookUrl || getEmbeddedWebhookUrl()) && navigator.onLine) {
-        pullDatabaseFromCloud(true, true).finally(() => {
-          isInitialCloudPullPending = false;
-          checkAndEnforceNewFarmCreationModal();
-          renderAll(true);
-        });
-      } else {
-        isInitialCloudPullPending = false;
-        checkAndEnforceNewFarmCreationModal();
-      }
-      startLiveRealtimeSyncEngine();
+      // في بعض متصفحات الوضع المخفي (Incognito) قد يكون IndexedDB مقيداً — نضمن ضبط isInitialCloudPullPending = true وتشغيل السحب السحابي فوراً
+      runInitialCloudPullSequence();
     });
   } else {
-    if ((appState.webhookUrl || getEmbeddedWebhookUrl()) && navigator.onLine) {
-      pullDatabaseFromCloud(true, true).finally(() => {
-        isInitialCloudPullPending = false;
-        checkAndEnforceNewFarmCreationModal();
-        renderAll(true);
-      });
-    } else {
-      isInitialCloudPullPending = false;
-      checkAndEnforceNewFarmCreationModal();
-    }
-    startLiveRealtimeSyncEngine();
+    runInitialCloudPullSequence();
   }
 
   // Toggle Live Sync from Header Button
@@ -5051,7 +5103,7 @@ function initFarmSalesApp() {
     if (btnInstallPwa) btnInstallPwa.classList.add("hidden");
     deferredPwaPrompt = null;
   });
-  const ACTIVE_PWA_CACHE_NAME = 'farm-sales-v103-farm-isolation';
+  const ACTIVE_PWA_CACHE_NAME = 'farm-sales-v104-incognito-cloud-restore';
 
   // Force app hard reload via Service Worker update lifecycle
   async function forceAppHardReload() {
@@ -5086,7 +5138,7 @@ function initFarmSalesApp() {
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
     if (!window.__swRegisteredOnceV86) {
       window.__swRegisteredOnceV86 = true;
-      navigator.serviceWorker.register('./sw.js?v=103', { scope: './' }).catch(() => {});
+      navigator.serviceWorker.register('./sw.js?v=104', { scope: './' }).catch(() => {});
     }
   }
 
@@ -5425,16 +5477,16 @@ function initFarmSalesApp() {
     if (finalWebhookUrl && finalWebhookUrl.startsWith('http')) {
       applyCloudWebhookUrlFromStartScreen(finalWebhookUrl);
       if (navigator.onLine) {
-        const isFreshWipedBrowser = !String(appState.farmName || '').trim() && countMovementsInDays(appState.days) === 0;
+        const isFreshWipedBrowser = !String(appState.farmName || '').trim() && countMovementsInDays(appState.days) === 0 && Object.keys(appState.farmsArchive || {}).length === 0;
         if (isFreshWipedBrowser) {
           appState.hasLocalEdits = false;
           appState.factoryZeroWipeAt = 0;
           appState.farmResetAt = 0;
-          isInitialCloudPullPending = true;
         }
+        isInitialCloudPullPending = true;
         if (btnLoginSubmitEl) {
           btnLoginSubmitEl.disabled = true;
-          btnLoginSubmitEl.innerHTML = '<span>🔐⏳</span><span>جاري فك تشفير السحابة واسترجاع المزرعة...</span>';
+          btnLoginSubmitEl.innerHTML = '<span>🔐⏳</span><span>جاري فك تشفير السحابة واسترجاع المزارع...</span>';
         }
         try {
           await pullDatabaseFromCloud(true, true);
@@ -5443,6 +5495,9 @@ function initFarmSalesApp() {
         if (btnLoginSubmitEl) {
           btnLoginSubmitEl.disabled = false;
           btnLoginSubmitEl.innerHTML = origBtnHtml;
+        }
+        if (lastCloudPullError && !String(appState.farmName || '').trim()) {
+          showToast(lastCloudPullError, '❌');
         }
       }
     }
@@ -8742,14 +8797,23 @@ function initFarmSalesApp() {
     } else {
       saveState(false);
       startLiveRealtimeSyncEngine();
-      if (forceCloudStatusEl) {
-        forceCloudStatusEl.textContent = '✅ تم حفظ وربط رابط السحابة بنجاح! السحابة فارغة حالياً ولا توجد بها مزرعة مسجلة بعد — اكتب اسم المزرعة الجديدة في الخيار (2) بالأسفل واضغط (إنشاء المزرعة) ليتم رفعها للسحابة فوراً.';
-        forceCloudStatusEl.className = 'p-2.5 rounded-xl text-xs font-extrabold text-center bg-emerald-100 text-emerald-950 border border-emerald-400';
-        forceCloudStatusEl.classList.remove('hidden');
+      if (lastCloudPullError) {
+        if (forceCloudStatusEl) {
+          forceCloudStatusEl.textContent = lastCloudPullError;
+          forceCloudStatusEl.className = 'p-2.5 rounded-xl text-xs font-extrabold text-center bg-rose-100 text-rose-900 border border-rose-400';
+          forceCloudStatusEl.classList.remove('hidden');
+        }
+        showToast(lastCloudPullError, '❌');
+      } else {
+        if (forceCloudStatusEl) {
+          forceCloudStatusEl.textContent = '✅ تم حفظ وربط رابط السحابة بنجاح! السحابة فارغة حالياً ولا توجد بها مزرعة مسجلة بعد — اكتب اسم المزرعة الجديدة في الخيار (2) بالأسفل واضغط (إنشاء المزرعة) ليتم رفعها للسحابة فوراً.';
+          forceCloudStatusEl.className = 'p-2.5 rounded-xl text-xs font-extrabold text-center bg-emerald-100 text-emerald-950 border border-emerald-400';
+          forceCloudStatusEl.classList.remove('hidden');
+        }
+        const inpNewFarm = document.getElementById('inpForceNewFarmName');
+        if (inpNewFarm) inpNewFarm.focus();
+        showToast('✅ تم ربط رابط السحابة! اكتب اسم المزرعة الجديدة بالأسفل لبدء الدورة ورفعها للسحابة.', '☁️');
       }
-      const inpNewFarm = document.getElementById('inpForceNewFarmName');
-      if (inpNewFarm) inpNewFarm.focus();
-      showToast('✅ تم ربط رابط السحابة! اكتب اسم المزرعة الجديدة بالأسفل لبدء الدورة ورفعها للسحابة.', '☁️');
     }
   }
 
@@ -9796,12 +9860,12 @@ function initFarmSalesApp() {
 
   // Pre-fetch and cache external style.css, vendor-loader.js, excel-template.js & the 6 modular ./js/*.js files (v86)
   const MODULAR_JS_SCRIPTS_ORDER = [
-    './js/core-state.js?v=103',
-    './js/accounting.js?v=103',
-    './js/storage-sync.js?v=103',
-    './js/excel-engine.js?v=103',
-    './js/print-export.js?v=103',
-    './js/ui-controllers.js?v=103'
+    './js/core-state.js?v=104',
+    './js/accounting.js?v=104',
+    './js/storage-sync.js?v=104',
+    './js/excel-engine.js?v=104',
+    './js/print-export.js?v=104',
+    './js/ui-controllers.js?v=104'
   ];
 
   async function preloadExternalAssetsForGoogleSitesEmbed() {
@@ -10010,14 +10074,14 @@ function initFarmSalesApp() {
       const bundledTplEl = cloneDoc.querySelector('#bundledGoogleSitesExcelTemplateJs');
       if (bundledTplEl) {
         const scTpl = document.createElement('script');
-        scTpl.setAttribute('src', './excel-template.js?v=103');
+        scTpl.setAttribute('src', './excel-template.js?v=104');
         bundledTplEl.replaceWith(scTpl);
       }
       const bundledStyleEl = cloneDoc.querySelector('#bundledGoogleSitesStyleCss');
       if (bundledStyleEl) {
         const lnk = document.createElement('link');
         lnk.setAttribute('rel', 'stylesheet');
-        lnk.setAttribute('href', './style.css?v=103');
+        lnk.setAttribute('href', './style.css?v=104');
         bundledStyleEl.replaceWith(lnk);
       }
     }

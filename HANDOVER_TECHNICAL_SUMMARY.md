@@ -1,7 +1,7 @@
 # 📘 وثيقة التسليم التقنية الشاملة (Comprehensive Technical Handover Document)
 
 **المشروع:** نظام محاضر لجان بيع المزارع (Offline-First PWA + Two-Way Excel Sync + Cloud Sync)
-**الإصدار المرجعي الحالي:** `v103` (`farm-sales-v103-farm-isolation` — Performance, QA Fortification & Enterprise Delta Sync) (Modular Architecture & Client-Side Delta Outbox Engine)
+**الإصدار المرجعي الحالي:** `v104` (`farm-sales-v104-incognito-cloud-restore` — Performance, QA Fortification & Enterprise Delta Sync) (Modular Architecture & Client-Side Delta Outbox Engine)
 **الهدف القادم المباشر:** تنفيذ المرحلة الرابعة والأخيرة (`v75`: End-to-End Cloud Delta Sync & GAS LockService)
 
 ---
@@ -17,7 +17,7 @@
 | `style.css` | التنسيقات المخصصة، قواعد الطباعة الحرجة (`@media print` بحجم A4 Landscape)، فئات التثبيت الاختياري للجداول الـ 12 (`sticky-headers-on`, `sticky-footers-on`, `sticky-right-cols-on`, `sticky-left-cols-on`)، وقواعد إخفاء العناصر غير الضرورية عند تفعيل وضع المندوب (`body.lite-field-mode-active`). |
 | `excel-template.js` | القالب الهيكلي ومحرك بناء وتنسيق شيتات الإكسيل الـ 15 بالمعادلات الحية والألوان والحدود الرسمية. |
 | `vendor/vendor-loader.js` | **محرك التحميل المحلي الذكي للمكتبات + درع منع التحديث اللانهائي:** يحمل المكتبات الـ 4 (`XLSX`, `Chart`, `html2canvas`, `jspdf`) بترتيب (`CacheStorage -> CDN -> Local Fallback`)، ويوفر دالة `downloadAndBundleVendorPackagesLocally()` لتنزيلها محلياً للعمل أوفلاين بنسبة 100%، كما يعترض `navigator.serviceWorker.register` وحدث `controllerchange` لمنع دخول الصفحة في حلقة تحديث لا نهائية (Infinite Reload Loop). |
-| `sw.js` | عامل الخدمة (Service Worker) بإصدار كاش `farm-sales-v103-farm-isolation`؛ يدير التخزين المسبق للأصول المحلية والـ CDN ودالة المطابقة الذكية `matchFromCacheSmart`. |
+| `sw.js` | عامل الخدمة (Service Worker) بإصدار كاش `farm-sales-v104-incognito-cloud-restore`؛ يدير التخزين المسبق للأصول المحلية والـ CDN ودالة المطابقة الذكية `matchFromCacheSmart`. |
 | `manifest.json` & Icons | إعدادات تطبيق الـ PWA (`icon-192.png`, `icon-512.png`) لدعم التثبيت المباشر على شاشة الهاتف والكمبيوتر. |
 
 ### ب. الوحدات البرمجية الـ 6 داخل مجلد `./js/` (تُحمّل بهذا الترتيب):
@@ -321,7 +321,7 @@
 
 ---
 
-## 7. ✅ سجل إنجازات وترقيات الإصدار `v103` (`farm-sales-v103-farm-isolation`)
+## 7. ✅ سجل إنجازات وترقيات الإصدار `v103` (`farm-sales-v104-incognito-cloud-restore`)
 
 تم في الإصدار **`v86`** إغلاق كافة ملاحظات الفحص التقني والجودة الشاملة (QA Audit) واعتماد التحسينات المعمارية والمحاسبية التالية:
 1. **إحكام طابور المزامنة الجزئية (`syncOutbox`):** إدراج أحداث تعديل أسماء التجار (`UPSERT_MERCHANT`) وإضافة/تعديل المستخدمين وتحديث الملف الشخصي (`UPSERT_USER`) في طابور `syncOutbox` لضمان مزامنتها اللحظية عبر بروتوكول `delta_sync`.
@@ -386,83 +386,83 @@
 18. **تحديثات الإصدار `v89` (`farm-sales-v89-core-sync-fix`):**
    - إصلاح حالة تسابق الإقلاع، ومعالجة تحول المصفوفات في فايربيز، وحماية طابور المزامنة من المسح الأعمى.
 
-19. **تحديثات الإصدار `v103` (`farm-sales-v103-farm-isolation`):**
+19. **تحديثات الإصدار `v103` (`farm-sales-v104-incognito-cloud-restore`):**
    - تفعيل ميزة استلام العهدة المبدئية عبر الزر الذكي المؤقت دون التأثير على تسلسل الميزان، مع تثبيت الحركات أسفل الجداول.
 
 
 ---
-### تحديث الإصدار `v103` (`farm-sales-v103-farm-isolation`)
+### تحديث الإصدار `v103` (`farm-sales-v104-incognito-cloud-restore`)
 - استخراج المتغيرات المحاسبية الدقيقة داخل دوال العرض وبناء ميزان تفصيلي لليوم وللمزرعة بنظام القوائم المطوية (Progressive Disclosure)
 
 
 ---
-### تحديث الإصدار `v103` (`farm-sales-v103-farm-isolation`)
+### تحديث الإصدار `v103` (`farm-sales-v104-incognito-cloud-restore`)
 - إيقاف خاصية المتصفح للاقتراحات التلقائية (Autocomplete) في حقول الإدخال، وتفعيل روتين الحذف التلقائي لنسخ الكاش القديمة من هواتف المستخدمين
 
 
 ---
-### تحديث الإصدار `v103` (`farm-sales-v103-farm-isolation`)
+### تحديث الإصدار `v103` (`farm-sales-v104-incognito-cloud-restore`)
 - تضمين مكتبات التصدير الشامل، برمجة دالة تصدير مركزية تدعم التوجيه التلقائي Portrait/Landscape وتقسيم الصفحات للـ PDF، دمج الخيارات في قائمة منسدلة، وتفعيل حذف الكاش القديم إجبارياً
 
 
 ---
-### تحديث الإصدار `v103` (`farm-sales-v103-farm-isolation`)
+### تحديث الإصدار `v103` (`farm-sales-v104-incognito-cloud-restore`)
 - إصلاح التنزيل المزدوج لصور الـ PDF/Image، إصلاح مشكلة نافذة الطباعة البيضاء، وتوحيد قالب البون ليكون 3 نسخ متطابقة موزعة بالتساوي على مقاس A4 Portrait، مع تحديث وحذف الكاش القديم
 
 
 ---
-### تحديث الإصدار `v103` (`farm-sales-v103-farm-isolation`)
+### تحديث الإصدار `v103` (`farm-sales-v104-incognito-cloud-restore`)
 - دمج أزرار البون في قائمة منسدلة (⚙️ تصدير) محمية من الاقتصاص، وتأمين الموقع بنظام تأكيد حذف مدمج (DOM Modal) لمنع الحذف بالخطأ بديلاً عن الدوال الافتراضية المحظورة، مع تفعيل الحذف التلقائي للكاش القديم.
 
 
 ---
-### تحديث الإصدار `v103` (`farm-sales-v103-farm-isolation`)
+### تحديث الإصدار `v103` (`farm-sales-v104-incognito-cloud-restore`)
 - المرحلة الأولى: إصلاح الواجهة وتجربة المستخدم (UI/UX) - تطبيق التموضع الثابت العائم الذكي (Fixed Position) للقوائم المنسدلة لمنع قفز الجداول، بناء مصائد تركيز للنوافذ المنبثقة (Focus Traps) مع دعم زر Escape ومنع التمرير الخلفي، وضبط طبقات Z-Index للرسائل.
 - المرحلة الثانية: سد الثغرات الأمنية وإدارة الذاكرة - حذف المفتاح السري المكشوف لمنع تسريب رابط Firebase، توفير 50% من مساحة LocalStorage بإلغاء تخزين المزرعة النشطة المزدوج، تطبيق كابح (Debounce) لمنع سيل الحفظ المتكرر عند إدخال العهدة، وإغلاق منافذ XSS في ملفات الطباعة.
 - المرحلة الثالثة والأخيرة: ترقية محرك المزامنة (Sync Engine) - تطبيق طابور متسلسل لـ IndexedDB، تحويل رفع Firebase إلى Granular PATCH لمنع مسح بيانات المندوبين الآخرين، إضافة نظام Trailing Retry لمنع سقوط التعديلات المتلاحقة، وضبط استهلاك البث الحي.
 
 
 ---
-### تحديث الإصدار `v103` (`farm-sales-v103-farm-isolation`)
-- الإصدار v103 (الجزء الأول): إصلاح تضارب فهارس Firebase عبر استبدال مصفوفة القسم بالكامل بعد الدمج الذري في مسار PATCH، وإضافة أحداث طابور المزامنة (UPDATE_DAY_META) لأزرار الخزينة السريعة.
-- الإصدار v103 (النهائي): تحسين الأداء عبر إيقاف التحميل الشبكي المسبق للملفات (Lazy Load)، حماية قوائم الواجهة من المزامنة الخلفية، وتوحيد جميع مراجع الكاش إلى v97 لتأكيد الاستقرار المؤسسي للنظام.
-- رقعة طوارئ (Hotfix v97-2 — `farm-sales-v103-farm-isolation`): تحصين أرشيف المزارع (`farmsArchive`) عند استيراد الإكسيل أو إنشاء/تبديل مزرعة جديدة مع إجبار الرفع الشامل (`PUT`)، وتطبيق الاتحاد التراكمي للأرشيف وفك الضغط التلقائي في `mergeCloudDataIntoLocal` و`applyParsedStateObject` لمنع اختفاء المزارع المحلية أو الفارغة.
-- رقعة التعزيز المالي الميداني (Hotfix — `farm-sales-v103-farm-isolation`): إضافة شريط التسوية التكميلية الذكي (`#smartSupplementalSettlementStrip`) وحماية متغيرات التعزيز (`supplementalCashAdded` / `supplementalTransferAdded`) داخل `distributeCustodyWaterfall` لتقفيل باقي الفاتورة أو إضافة دفعات نقدية/تحويل فوق العهدة بضغطة زر مع إمكانية التراجع الفوري.
+### تحديث الإصدار `v103` (`farm-sales-v104-incognito-cloud-restore`)
+- الإصدار v104 (الجزء الأول): إصلاح تضارب فهارس Firebase عبر استبدال مصفوفة القسم بالكامل بعد الدمج الذري في مسار PATCH، وإضافة أحداث طابور المزامنة (UPDATE_DAY_META) لأزرار الخزينة السريعة.
+- الإصدار v104 (النهائي): تحسين الأداء عبر إيقاف التحميل الشبكي المسبق للملفات (Lazy Load)، حماية قوائم الواجهة من المزامنة الخلفية، وتوحيد جميع مراجع الكاش إلى v97 لتأكيد الاستقرار المؤسسي للنظام.
+- رقعة طوارئ (Hotfix v97-2 — `farm-sales-v104-incognito-cloud-restore`): تحصين أرشيف المزارع (`farmsArchive`) عند استيراد الإكسيل أو إنشاء/تبديل مزرعة جديدة مع إجبار الرفع الشامل (`PUT`)، وتطبيق الاتحاد التراكمي للأرشيف وفك الضغط التلقائي في `mergeCloudDataIntoLocal` و`applyParsedStateObject` لمنع اختفاء المزارع المحلية أو الفارغة.
+- رقعة التعزيز المالي الميداني (Hotfix — `farm-sales-v104-incognito-cloud-restore`): إضافة شريط التسوية التكميلية الذكي (`#smartSupplementalSettlementStrip`) وحماية متغيرات التعزيز (`supplementalCashAdded` / `supplementalTransferAdded`) داخل `distributeCustodyWaterfall` لتقفيل باقي الفاتورة أو إضافة دفعات نقدية/تحويل فوق العهدة بضغطة زر مع إمكانية التراجع الفوري.
 
 
 ---
-### تحديث الإصدار `v103` (`farm-sales-v103-farm-isolation`)
+### تحديث الإصدار `v103` (`farm-sales-v104-incognito-cloud-restore`)
 - توحيد المحاذاة المسطرية (`items-end` وارتفاع `38px`) لخانات سداد فاتورة اليوم، وتصميم شريط التسوية التكميلية كصف شبكي رباعي نظيف (`34px`) بدون عناوين وصفية طويلة.
-- إعادة هيكلة شريط الإجراءات السفلي العائم (`#mobileWeighbridgeActionBar`) والأزرار البديلة (`#inlineSaleFormActionsMobile`) بنظام الشبكات الصريح (`Grid Layouts`) على الموبايل والكمبيوتر مع توحيد الارتفاع (`h-10`) وتحديث الكاش إلى `farm-sales-v103-farm-isolation` (`?v=98`).
+- إعادة هيكلة شريط الإجراءات السفلي العائم (`#mobileWeighbridgeActionBar`) والأزرار البديلة (`#inlineSaleFormActionsMobile`) بنظام الشبكات الصريح (`Grid Layouts`) على الموبايل والكمبيوتر مع توحيد الارتفاع (`h-10`) وتحديث الكاش إلى `farm-sales-v104-incognito-cloud-restore` (`?v=98`).
 
 
 ---
-### تحديث الإصدار `v103` (`farm-sales-v103-farm-isolation`)
-- الإصدار v103: دمج لوحة مفاتيح محاسبية افتراضية (POS Numpad) بتخطيط الآلة الحاسبة، لحل مشكلة الذاكرة العضلية ومنع ظهور لوحة مفاتيح الهاتف العشوائية عبر inputmode='none'، مع دعم التنقل الذكي والتحديث الحي للمستندات.
+### تحديث الإصدار `v103` (`farm-sales-v104-incognito-cloud-restore`)
+- الإصدار v104: دمج لوحة مفاتيح محاسبية افتراضية (POS Numpad) بتخطيط الآلة الحاسبة، لحل مشكلة الذاكرة العضلية ومنع ظهور لوحة مفاتيح الهاتف العشوائية عبر inputmode='none'، مع دعم التنقل الذكي والتحديث الحي للمستندات.
 
 
 ---
-### تحديث الإصدار `v103` (`farm-sales-v103-farm-isolation`)
-- الإصدار v103: تحسين واجهة شريط التسوية التكميلية (`#smartSupplementalSettlementStrip`) عبر تقريب قيمة الآجل (`Math.round` مع `fmtInt` بدون كسور عشرية)، واختصار نصوص الأزرار إلى `تقفيل كاش (...)` و`تقفيل تحويل (...)`، وتفعيل التفاف النص التلقائي (`whitespace-normal break-words`) والارتفاع المرن (`min-h-[38px] h-auto py-1 px-1`) لمنع انقطاع النصوص على الشاشات الضيقة، مع توحيد الكاش إلى `farm-sales-v103-farm-isolation` (`?v=100`).
+### تحديث الإصدار `v103` (`farm-sales-v104-incognito-cloud-restore`)
+- الإصدار v104: تحسين واجهة شريط التسوية التكميلية (`#smartSupplementalSettlementStrip`) عبر تقريب قيمة الآجل (`Math.round` مع `fmtInt` بدون كسور عشرية)، واختصار نصوص الأزرار إلى `تقفيل كاش (...)` و`تقفيل تحويل (...)`، وتفعيل التفاف النص التلقائي (`whitespace-normal break-words`) والارتفاع المرن (`min-h-[38px] h-auto py-1 px-1`) لمنع انقطاع النصوص على الشاشات الضيقة، مع توحيد الكاش إلى `farm-sales-v104-incognito-cloud-restore` (`?v=100`).
 
 
 ---
-### تحديث الإصدار `v103` (`farm-sales-v103-farm-isolation`)
-- الإصدار v103: إصلاح عدم ظهور اللوحة الافتراضية عبر الحقن الذاتي للـ DOM، حماية التفاعل من الـ Event Bubbling، وإزالة الكسور من خانة آجل اليوم عبر Math.round().
+### تحديث الإصدار `v103` (`farm-sales-v104-incognito-cloud-restore`)
+- الإصدار v104: إصلاح عدم ظهور اللوحة الافتراضية عبر الحقن الذاتي للـ DOM، حماية التفاعل من الـ Event Bubbling، وإزالة الكسور من خانة آجل اليوم عبر Math.round().
 
 
 ---
-### تحديث الإصدار `v103` (`farm-sales-v103-farm-isolation`)
-- الإصدار v103: إزالة ترويسة لوحة الأرقام لتوفير المساحة، دمج شريط الإجراءات العائم (Action-Dock) فوق الأزرار لتسريع الحفظ، ونقل إعدادات اللوحة لصفحة التفضيلات.
+### تحديث الإصدار `v103` (`farm-sales-v104-incognito-cloud-restore`)
+- الإصدار v104: إزالة ترويسة لوحة الأرقام لتوفير المساحة، دمج شريط الإجراءات العائم (Action-Dock) فوق الأزرار لتسريع الحفظ، ونقل إعدادات اللوحة لصفحة التفضيلات.
 
 
 ---
 
-## 🏗️ التحديث المعماري الشامل ومرجع التسليم النهائي — الإصدار `v103` (`farm-sales-v103-farm-isolation`)
+## 🏗️ التحديث المعماري الشامل ومرجع التسليم النهائي — الإصدار `v103` (`farm-sales-v104-incognito-cloud-restore`)
 
 > **حالة النظام المرجعية للانتقال الفوري إلى محادثة جديدة (Zero-Context-Loss Handover Snapshot):**
-> - **رقم الإصدار الحالي:** `v103` (`?v=103`)
-> - **اسم الكاش المعتمد في `sw.js` و`index.html` و`vendor/vendor-loader.js`:** `farm-sales-v103-farm-isolation`
+> - **رقم الإصدار الحالي:** `v104` (`?v=104`)
+> - **اسم الكاش المعتمد في `sw.js` و`index.html` و`vendor/vendor-loader.js`:** `farm-sales-v104-incognito-cloud-restore`
 > - **نموذج الأمان السحابي (Firebase):** قفل قواعد Realtime Database بـ `".read": false, ".write": false` (أو `auth != null`) مع الاتصال عبر `Database Secret` (`?auth=`) المحفوظ والمشفر في الخزينة.
 
 ### 1. معمارية العزل الصارم للمزارع (`Strict Farm Isolation Architecture — v103`)
@@ -488,7 +488,7 @@
 | :--- | :--- |
 | **`index.html`** | الواجهة الرئيسية، التبويبات الـ 6، شريط الإجراءات الشبكي العائم (`#mobileWeighbridgeActionBar`) والأزرار البديلة (`#inlineSaleFormActionsMobile`)، درج لوحة الأرقام الافتراضية الخالي من الترويسة (`#virtualPosNumpadDrawer`)، وإعدادات اللوحة داخل تبويب "تفضيلات الواجهة" (`#virtualNumpadControlBox`). جميع الروابط موحدة على `?v=103`. |
 | **`style.css`** | التنسيقات المحلية للعمل أوفلاين، محاذاة مسطرية لخانات سداد فاتورة اليوم (`38px`) وشريط التسوية التكميلية (`min-h-[38px]` مع التفاف النصوص)، تخطيط `Grid` للشريط العائم (`lg:grid-cols-12`)، وتنسيق تموضع `Action-Dock` فوق `Virtual POS Numpad`. |
-| **`sw.js`** | كاش موحد `farm-sales-v103-farm-isolation`؛ `self.skipWaiting()` في `install`، وحذف إجباري لجميع الكاشات القديمة (`v102`, `v101`, `v100`, ...) + `self.clients.claim()` في `activate`، مع مهلة شبكة `3s`. |
+| **`sw.js`** | كاش موحد `farm-sales-v104-incognito-cloud-restore`؛ `self.skipWaiting()` في `install`، وحذف إجباري لجميع الكاشات القديمة (`v102`, `v101`, `v100`, ...) + `self.clients.claim()` في `activate`، مع مهلة شبكة `3s`. |
 | **`vendor/vendor-loader.js`** | تحميل المكتبات الـ 4 محلياً (`XLSX`, `Chart`, `html2canvas`, `jspdf`) + درع منع التحديث اللانهائي (`Infinite Reload Loop Guard`) مربوط بـ `./sw.js?v=103`. |
 | **`js/core-state.js`** | `appState`، `TAB_INSTANCE_ID`، عزل `sessionStorage` (`persistTabSessionSelection` / `hydrateActiveFarmFieldsFromArchive`)، خزينة الرابط المشفر (`v70_vault`)، معايرة التوقيت، ومنع تكرار السجلات. |
 | **`js/accounting.js`** | المحرك المحاسبي الثابت (لم يُمس في `v103`): معادلات اليوم والتراكمي (`roundMoney2`)، تكويد التجار الموحد، التوزيع المتدرج للعهدة، وأوضاع التصفير الذكي الثلاثة. |
@@ -496,3 +496,14 @@
 | **`js/excel-engine.js`** | الاستيراد والتصدير الثنائي لـ 15 شيت إكسيل (`importWorkbookIntoAppState` يرفع المزرعة المستوردة عبر `IMPORT_FARM` + `PATCH` معزول دون مسح مزارع أخرى) والنسخ الاحتياطي JSON. |
 | **`js/print-export.js`** | طباعة بون الميزان (3 نسخ A4)، المحاضر الرسمية، كشوف التجار، وتصدير `PNG`/`PDF` (`?v=103`). |
 | **`js/ui-controllers.js`** | لوحة المفاتيح المحاسبية الافتراضية (`Virtual POS Numpad` — `7-8-9` بالأعلى، `inputmode="none"`، حقن ذاتي `ensureVirtualPosNumpadMounted`، دمج `Action-Dock` فوق اللوحة)، شريط التسوية التكميلية الذكي (`#smartSupplementalSettlementStrip` مع تقريب الآجل بـ `Math.round`), ووضع المندوب المبسط (`Lite Field Mode`). |
+
+
+---
+
+## ☁️ تحديث الإصدار `v104` (`farm-sales-v104-incognito-cloud-restore`) — استرجاع المزارع السحابية تلقائياً للمتصفح الجديد والمخفي
+- **الإصدار الحالي واسم الكاش المعتمد:** `v104` (`?v=104`) — `farm-sales-v104-incognito-cloud-restore`.
+- **الملخص التنفيذي:** إصلاح استرجاع المزارع السحابية تلقائياً في المتصفح الجديد والوضع المخفي (Incognito): معالجة غياب مصفوفة `merchants` في Firebase، تصحيح ترتيب احتساب `isLocalEffectivelyFresh`، احتساب حركات `farmsArchive` في فحص التصفير، وتفعيل أحدث مزرعة سحابية تلقائياً عند الإقلاع وتسجيل الدخول.
+- **التفاصيل الهندسية المنفذة في `v104`:**
+  1. **`js/storage-sync.js` (`normalizeIncomingCloudPayload` & `hasValidCloudStatePayload`):** ضمان تحويل `data.merchants` دائماً إلى مصفوفة صالحة (بالاستخراج من `data.merchants` أو `data.merchantsRegistry` أو `data.farmsArchive` أو الافتراضي `[]`) وتهيئة `data.users` كمصفوفة، مع إزالة اشتراط وجود `merchants` في الجذر في `pullDatabaseFromCloud` و`mergeCloudDataIntoLocal` و`performAtomicPreFetchMerge` و`triggerThrottledFirebaseStreamPull` و`applyParsedStateObject`.
+  2. **`js/storage-sync.js` (`isCloudWipedOrReset` & `mergeCloudDataIntoLocal` & `sanitizeMergedTombstonesAgainstLiveData`):** جمع حركات جميع مزارع `data.farmsArchive` مع `data.days` ومنع التصفير المحلي نهائياً عند وجود أي مزرعة في الأرشيف السحابي؛ احتساب `isLocalEffectivelyFresh` قبل دمج `cloudData.farmsArchive`؛ فرز المزارع الحية تنازلياً حسب أحدث `updatedAt` (ثم عدد الحركات) لتفعيل أحدث مزرعة تلقائياً وحفظها في `sessionStorage` و`LAST_OPENED_FARM_KEY`؛ وتضمين `farmsArchive[fn].updatedAt` في تطهير شواهد قبور المزارع.
+  3. **`js/ui-controllers.js` (`initFarmSalesApp`, `#gatewayLoginForm`, `checkAndEnforceNewFarmCreationModal`):** دعم معامل الرابط `?cloud=...` / `?webhook=...`، ضمان `isInitialCloudPullPending = true` في كافة مسارات الإقلاع (بما فيها فرع `.catch()` عند تقييد `IndexedDB` في الوضع المخفي)، إطلاق السحب التلقائي عند وجود رابط سحابة صالح قبل إظهار شاشة إنشاء المزرعة، وعرض رسائل الخطأ الحقيقية (`lastCloudPullError` مثل `401` أو انقطاع الشبكة) بوضوح داخل النافذة.
